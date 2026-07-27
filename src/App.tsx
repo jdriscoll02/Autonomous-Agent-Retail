@@ -1,7 +1,9 @@
+import RetailSimulation from "./components/RetailSimulation";
+
 function App() {
   return (
     <main>
-      <h1>Agent sim</h1>
+      <RetailSimulation />
     </main>
   );
 }
