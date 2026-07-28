@@ -137,6 +137,33 @@ function deductPurchase(s: AgentRuntimeState, fixture: FixtureData) {
 }
 ```
 
+**More ideas that would improve simulation quality:**
+
+- **Novelty decay:** repeated exposure to the same promo should matter. Otherwise an agent walking past the same endcap five times treats it as equally exciting each time.
+
+$$\text{Attractiveness}_{\text{eff}} = \text{Attractiveness}_{\text{base}} \cdot e^{-\lambda \cdot \text{exposureCount}}$$
+
+The code might look something like:
+
+```typescript
+interface FixtureExposure {
+  exposureCount: number; // increments each time this agent enters FOV+LOS of the fixture
+}
+
+function computeNoveltyDecay(exposureCount: number, lambda = 0.35): number {
+  return Math.exp(-lambda * exposureCount);
+}
+
+// inside runDecisionTick, alongside affordabilityFactor
+const noveltyFactor = computeNoveltyDecay(s.exposureMap.get(promo.id) ?? 0);
+```
+
+- **Social proof (queue/crowd attraction or avoidance)** — a fixture with other agents already browsing it should read as more (or less, per persona) attractive. This gives us emergent clustering/crowd behaviour for free instead of needing a separate crowd-simulation pass.
+
+$$\text{Utility}' = \text{Utility} \times \left(1 + \kappa \cdot \ln\left(1 + N_{\text{nearby}}\right)\right)$$
+
+where $\kappa > 0$ for crowd-driven personas (CASUAL) and $\kappa < 0$ for crowd-averse ones (ELDERLY).
+
 ## Performance Optimisations
 
 1. **Zero-Allocation Scratch Objects:** Vector and Ray objects (`_scratchDir`, `_scratchHit`, `_scratchRay`, `_seekDir`, `_forward`) are initialised once outside the render loops to eliminate Garbage Collection (GC) overhead.
