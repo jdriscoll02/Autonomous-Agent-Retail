@@ -8,7 +8,7 @@ This technical overview details the architecture, behavioural mechanics, visual 
 
 The system simulates shopper behavior using a decoupled architecture that separates high-level decision-making from frame-by-frame steering and movement.
 
-![Mermaid diagram of architecture](image.png)
+![Mermaid diagram of architecture](/public/image.png)
 
 See mermaid diagram attached for more.
 
