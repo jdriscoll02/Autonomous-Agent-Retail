@@ -1,4 +1,4 @@
-import React, { useRef, useState } from "react";
+import React, { useEffect, useRef } from "react";
 import * as THREE from "three";
 import type { Persona } from "../constants/agents";
 import { Html } from "@react-three/drei";
@@ -10,6 +10,7 @@ import {
   type FixtureData,
 } from "../constants/store";
 import type { MacroState } from "../types/types";
+import { useAgentTracker } from "../hooks/useAgentTracker";
 
 interface AgentProps {
   id: string;
@@ -139,6 +140,36 @@ const PROMO_BASE_DWELL = 3.0;
 const ARRIVAL_RADIUS = 0.5;
 const DECISION_INTERVAL = 0.2; // seconds between AI re-evaluations
 const REFERENCE_SPEED = 2.5; // persona speed treated as "average" pace for dwell scaling
+
+// Used to fake a lightweight version of RVO2
+const PERSONAL_SPACE_RADIUS = 1.2; // distance at which agents start giving way
+const AVOIDANCE_STRENGTH = 10.0; // how aggressively they push apart
+function computeAgentAvoidance(
+  currentAgentId: string,
+  currentPos: THREE.Vector3,
+  allAgents: Map<string, THREE.Vector3>, // Store reference to all agents' current positions
+  outAvoidForce: THREE.Vector3,
+): THREE.Vector3 {
+  outAvoidForce.set(0, 0, 0);
+  const tempVec = new THREE.Vector3();
+
+  allAgents.forEach((otherPos, otherId) => {
+    if (otherId === currentAgentId) return;
+
+    const dist = currentPos.distanceTo(otherPos);
+    if (dist < PERSONAL_SPACE_RADIUS && dist > 0.001) {
+      // Repulsion force scales inversely with distance
+      const overlap = PERSONAL_SPACE_RADIUS - dist;
+      tempVec
+        .subVectors(currentPos, otherPos)
+        .normalize()
+        .multiplyScalar(overlap * AVOIDANCE_STRENGTH);
+      outAvoidForce.add(tempVec);
+    }
+  });
+
+  return outAvoidForce;
+}
 
 // Reusable scratch objects for line-of-sight checks — avoids allocating new
 // vectors/rays every time an agent's decision tick runs.
@@ -273,6 +304,8 @@ function handleArrival(s: AgentRuntimeState, persona: Persona) {
   // CHECKOUT arrivals have nowhere further to route to — the agent stops.
 }
 
+const randomDecision = Math.random();
+
 export const RealisticAgent: React.FC<AgentProps> = ({
   id,
   persona,
@@ -282,7 +315,16 @@ export const RealisticAgent: React.FC<AgentProps> = ({
 }) => {
   const groupRef = useRef<THREE.Group>(null);
   const infoRef = useRef<HTMLDivElement>(null);
-  const [randomDecision] = useState(() => Math.random());
+
+  const agentMapRef = useAgentTracker();
+  // Register and cleanup agent from shared map on mount/unmount
+  useEffect(() => {
+    const currentAgentMap = agentMapRef.current;
+
+    return () => {
+      currentAgentMap?.delete(id);
+    };
+  }, [id, agentMapRef]);
 
   // Lazily initialize the agent's runtime state exactly once (not on every
   // render) and immediately plan its first route.
@@ -310,6 +352,11 @@ export const RealisticAgent: React.FC<AgentProps> = ({
     const s = stateRef.current;
     if (!group || !s) return;
 
+    // UPDATE LIVE POSITION IN SHARED TRACKER
+    if (agentMapRef.current) {
+      agentMapRef.current.set(id, s.pos);
+    }
+
     const dt = rawDelta * simSpeedRef.current;
     if (dt === 0) return; // paused
 
@@ -328,6 +375,11 @@ export const RealisticAgent: React.FC<AgentProps> = ({
 
     // ---- "Body": dwell at a fixture, or walk the current route ----
     if (s.macroState === "BROWSE_FIXTURE") {
+      // Visually rotate agent as they browse
+      const lookPhase = (performance.now() / 600) % (Math.PI * 2);
+      const browseBaseYaw = 1;
+      group.rotation.y = browseBaseYaw + Math.sin(lookPhase) * 0.25;
+
       s.dwellTimer -= dt;
       if (s.dwellTimer <= 0) {
         advanceAfterBrowsing(s);
@@ -348,6 +400,25 @@ export const RealisticAgent: React.FC<AgentProps> = ({
           .subVectors(target, s.pos)
           .normalize()
           .multiplyScalar(persona.speed * FRAME_RATE_BASELINE);
+
+        const avoidForce = computeAgentAvoidance(
+          id,
+          s.pos,
+          agentMapRef.current,
+          _scratchDir,
+        );
+
+        // Blend Preferred Velocity + Avoidance Velocity (Truncate to max speed)
+        s._seekDir.add(avoidForce);
+        if (
+          s._seekDir.lengthSq() >
+          (persona.speed * FRAME_RATE_BASELINE) ** 2
+        ) {
+          s._seekDir
+            .normalize()
+            .multiplyScalar(persona.speed * FRAME_RATE_BASELINE);
+        }
+
         const velSmoothing = frameLerpAlpha(0.1, dt);
         s.vel.lerp(s._seekDir, velSmoothing);
         s.pos.addScaledVector(s.vel, dt);

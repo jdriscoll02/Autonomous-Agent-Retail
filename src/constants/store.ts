@@ -108,7 +108,34 @@ export const STORE_FIXTURES: FixtureData[] = [
     approachPoint: new THREE.Vector3(3.35, 0.75, -2), // west side, gap toward aisle-2
   },
   {
-    id: "promo-gruen",
+    id: "aisle-4",
+    position: new THREE.Vector3(-5, 1.5, -13),
+    size: new THREE.Vector3(1.5, 3, 7),
+    type: "SHELF",
+    color: "#475569",
+    attractiveness: 0.2,
+    approachPoint: new THREE.Vector3(-3.35, 0.75, -13), // east side, gap toward aisle-4
+  },
+  {
+    id: "aisle-5",
+    position: new THREE.Vector3(0, 1.5, -13),
+    size: new THREE.Vector3(1.5, 3, 7),
+    type: "SHELF",
+    color: "#475569",
+    attractiveness: 0.2,
+    approachPoint: new THREE.Vector3(3.35, 0.75, -13), // west side, gap toward aisle-5
+  },
+  {
+    id: "promo-gruen-1",
+    position: new THREE.Vector3(8, 0.75, -13),
+    size: new THREE.Vector3(2, 1.5, 2),
+    type: "PROMO",
+    color: "#ec4899",
+    attractiveness: 0.45,
+    approachPoint: new THREE.Vector3(8, 0.75, -11), // north side
+  },
+  {
+    id: "promo-gruen-2",
     position: new THREE.Vector3(-1, 0.75, 4),
     size: new THREE.Vector3(2, 1.5, 2),
     type: "PROMO",

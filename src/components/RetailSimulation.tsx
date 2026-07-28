@@ -118,7 +118,7 @@ export default function RetailSimuation() {
           id="A1"
           persona={PERSONAS.CASUAL}
           startPos={new THREE.Vector3(-8, 0.75, 6)}
-          shoppingList={["aisle-3", "checkout"]}
+          shoppingList={["aisle-3", "aisle-5", "checkout"]}
           simSpeedRef={simSpeedRef}
         />
         <RealisticAgent
@@ -133,6 +133,27 @@ export default function RetailSimuation() {
           persona={PERSONAS.ELDERLY}
           startPos={new THREE.Vector3(-8, 0.75, 2)}
           shoppingList={["aisle-2", "checkout"]}
+          simSpeedRef={simSpeedRef}
+        />
+        <RealisticAgent
+          id="A4"
+          persona={PERSONAS.FOCUSED}
+          startPos={new THREE.Vector3(-8, 0.75, 2)}
+          shoppingList={["aisle-3", "checkout"]}
+          simSpeedRef={simSpeedRef}
+        />
+        <RealisticAgent
+          id="A5"
+          persona={PERSONAS.ELDERLY}
+          startPos={new THREE.Vector3(-8, 0.75, 2)}
+          shoppingList={["aisle-5", "checkout"]}
+          simSpeedRef={simSpeedRef}
+        />
+        <RealisticAgent
+          id="A6"
+          persona={PERSONAS.CASUAL}
+          startPos={new THREE.Vector3(-8, 0.75, 2)}
+          shoppingList={["aisle-4", "checkout"]}
           simSpeedRef={simSpeedRef}
         />
       </Canvas>

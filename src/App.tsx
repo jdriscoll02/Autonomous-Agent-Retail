@@ -1,9 +1,12 @@
 import RetailSimulation from "./components/RetailSimulation";
+import { AgentTrackerProvider } from "./providers/AgentTrackerProvider";
 
 function App() {
   return (
     <main>
-      <RetailSimulation />
+      <AgentTrackerProvider>
+        <RetailSimulation />
+      </AgentTrackerProvider>
     </main>
   );
 }
