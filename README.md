@@ -91,7 +91,7 @@ $$\text{Utility} = \text{Attractiveness} \times \text{ImpulseWeight} \times \tex
 
 Where
 
-$$ \text{AffordabilityFactor} = \operatorname{clamp}\left(1 - \frac{\text{Price}}{\text{RemainingBudget}}\right) $$
+$$ \text{AffordabilityFactor} = \mathop{clamp}\left(1 - \frac{\text{Price}}{\text{RemainingBudget}}\right) $$
 
 So a £2 item barely dents a £40 budget (factor ≈0.95, basically unchanged), but something that would eat most of what's left gets suppressed hard, and anything the agent flat-out can't afford (factor ≤0) never triggers regardless of how attractive it is. We could go a step further and make the affordability curve persona-specific (a price-sensitive persona gets a steeper penalty per dollar spent) but the clamp above is the minimum viable version.
 
