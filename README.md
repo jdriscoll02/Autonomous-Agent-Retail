@@ -164,6 +164,70 @@ $$\text{Utility}' = \text{Utility} \times \left(1 + \kappa \cdot \ln\left(1 + N_
 
 where $\kappa > 0$ for crowd-driven personas (CASUAL) and $\kappa < 0$ for crowd-averse ones (ELDERLY).
 
+The code for this might look something like:
+
+```Typescript
+// --- Persona extension: conformity direction/strength ---
+interface PersonaTraits {
+  // ...existing fields (speed, patienceDecay, impulseWeight)
+  socialProofWeight: number; // κ. Positive = drawn to crowds, negative = avoids them
+}
+
+// e.g. CASUAL: +0.35 (conformity-driven, drawn to a crowd around a promo)
+// FOCUSED:      +0.05 (barely notices)
+// ELDERLY:      -0.25 (crowd-averse, prefers quieter fixtures)
+
+// --- Counts other agents within a radius of a target position, ---
+// --- excluding the querying agent itself ---
+function countNearbyAgents(
+  targetPos: THREE.Vector3,
+  selfId: string,
+  agentTracker: Map<string, THREE.Vector3>,
+  radius = 2.5
+): number {
+  const radiusSq = radius * radius;
+  let count = 0;
+
+  for (const [id, pos] of agentTracker) {
+    if (id === selfId) continue;
+    // squared distance check, consistent with findNearestNavNodeId's approach
+    if (targetPos.distanceToSquared(pos) <= radiusSq) {
+      count++;
+    }
+  }
+  return count;
+}
+
+// --- Social proof factor, applied multiplicatively like the other terms ---
+function computeSocialProofFactor(nearbyCount: number, kappa: number): number {
+  return 1 + kappa * Math.log(1 + nearbyCount);
+}
+
+// --- Inside runDecisionTick, extending the utility score further ---
+const nearbyCount = countNearbyAgents(promo.position, s.id, agentTracker, PROMO_PROXIMITY_RADIUS);
+const socialProofFactor = computeSocialProofFactor(nearbyCount, persona.socialProofWeight);
+
+const impulseScore =
+  promo.attractiveness *
+  persona.impulseWeight *
+  distanceFactor *
+  patienceFactor *
+  affordabilityFactor *
+  noveltyFactor *
+  socialProofFactor;
+
+if (impulseScore > IMPULSE_THRESHOLD) {
+  s.macroState = "IMPULSE_DIVERT";
+  s.routeQueue = planRoute(s.pos, promo);
+}
+```
+
+With those extra additions the utility score would look something like:
+
+$$\text{Utility} = \text{Attractiveness} \times \text{ImpulseWeight} \times \text{DistanceFactor} \times \text{PatienceFactor} \times \text{AffordabilityFactor} times \text{NoveltyFactor} times \text{SocialProofFactor}$$
+
+And could be infinitely expanded with more factors for more realistic simulation.
+
 ## Performance Optimisations
 
 1. **Zero-Allocation Scratch Objects:** Vector and Ray objects (`_scratchDir`, `_scratchHit`, `_scratchRay`, `_seekDir`, `_forward`) are initialised once outside the render loops to eliminate Garbage Collection (GC) overhead.
