@@ -224,7 +224,7 @@ if (impulseScore > IMPULSE_THRESHOLD) {
 
 With those extra additions the utility score would look something like:
 
-$$\text{Utility} = \text{Attractiveness} \times \text{ImpulseWeight} \times \text{DistanceFactor} \times \text{PatienceFactor} \times \text{AffordabilityFactor} times \text{NoveltyFactor} times \text{SocialProofFactor}$$
+$$\text{Utility} = \text{Attractiveness} \times \text{ImpulseWeight} \times \text{DistanceFactor} \times \text{PatienceFactor} \times \text{AffordabilityFactor} \times \text{NoveltyFactor} \times \text{SocialProofFactor}$$
 
 And could be infinitely expanded with more factors for more realistic simulation.
 
