@@ -52,7 +52,8 @@ Personas can be scaled infinitely, as can their preferred behaviours. If the pro
 ### Kinematics & Spatial Avoidance
 
 - **Delta-Time Frame Independence:** Steering and rotation lerp alphas scale dynamically relative to a baseline rate ($60\text{ fps}$) using:
-  $$\alpha_{\text{frame}} = 1 - (1 - \alpha_{\text{base}})^{\Delta t \cdot 60}$$
+
+$$ \large \alpha*{\text{frame}} = 1 - (1 - \alpha*{\text{base}})^{\Delta t \cdot 60} $$
 
 ```Typescript
 // Converts a "per-frame at 60fps" smoothing factor into a delta-time-correct // one, so steering/turning feels identical regardless of actual frame rate.
@@ -76,22 +77,23 @@ group.rotation.y = THREE.MathUtils.lerp(group.rotation.y, facingAngle, rotSmooth
 
 ### Perception & Dynamic Decision Engine
 
-Agents have a concept of only seeing what is in front of them, influencing their decision making process. Decision loops execute on a staggered variable tick (~$200\text{ ms}$) rather than per frame to maintain runtime performance:
+Agents have a concept of only seeing what is in front of them, influencing their decision making process. Decision loops execute on a staggered variable tick (~$200\text{ms}$) rather than per frame to maintain runtime performance:
 
 - **Field of View (FOV):** Evaluates dot-product angles between agent forward vectors and target vectors ($\theta \le 60^{\circ}$).
 - **Raycast Line of Sight (LOS):** Ray-box intersection tests against bounding boxes (`SHELF_BOXES`) verify that physical barriers (shelves) do not block sightlines to target fixtures.
 - **Impulse Utility Calculation:** The current impulse buy calculation is very trivial:
-  $$\text{Utility} = \text{Attractiveness} \times \text{ImpulseWeight} \times \text{DistanceFactor} \times \text{PatienceFactor}$$
+
+  $$ \large \text{Utility} = \text{Attractiveness} \times \text{ImpulseWeight} \times \text{DistanceFactor} \times \text{PatienceFactor} $$
 
 An impulse divert triggers when this score crosses the baseline threshold ($0.22$). The problem with this utility equation is that a shopper with an empty wallet is just as likely to divert as someone who's just been paid.
 
 **An improved idea:** In an improved system we should apply an `AffordabilityFactor` parameter folded in:
 
-$$\text{Utility} = \text{Attractiveness} \times \text{ImpulseWeight} \times \text{DistanceFactor} \times \text{PatienceFactor} \times \text{AffordabilityFactor}$$
+$$ \large \text{Utility} = \text{Attractiveness} \times \text{ImpulseWeight} \times \text{DistanceFactor} \times \text{PatienceFactor} \times \text{AffordabilityFactor} $$
 
 Where
 
-$$ \text{AffordabilityFactor} = \mathop{clamp}\left(1 - \frac{\text{Price}}{\text{RemainingBudget}}\right) $$
+$$ \large \text{AffordabilityFactor} = \mathop{clamp}\left(1 - \frac{\text{Price}}{\text{RemainingBudget}}\right) $$
 
 So a £2 item barely dents a £40 budget (factor ≈0.95, basically unchanged), but something that would eat most of what's left gets suppressed hard, and anything the agent flat-out can't afford (factor ≤0) never triggers regardless of how attractive it is. We could go a step further and make the affordability curve persona-specific (a price-sensitive persona gets a steeper penalty per dollar spent) but the clamp above is the minimum viable version.
 
@@ -141,7 +143,7 @@ function deductPurchase(s: AgentRuntimeState, fixture: FixtureData) {
 
 - **Novelty decay:** repeated exposure to the same promo should matter. Otherwise an agent walking past the same endcap five times treats it as equally exciting each time.
 
-$$\text{Attractiveness}_{\text{eff}} = \text{Attractiveness}_{\text{base}} \cdot e^{-\lambda \cdot \text{exposureCount}}$$
+$$ \large \text{Attractiveness}_{\text{eff}} = \text{Attractiveness}_{\text{base}} \cdot e^{-\lambda \cdot \text{exposureCount}} $$
 
 The code might look something like:
 
@@ -160,7 +162,7 @@ const noveltyFactor = computeNoveltyDecay(s.exposureMap.get(promo.id) ?? 0);
 
 - **Social proof (queue/crowd attraction or avoidance)** — a fixture with other agents already browsing it should read as more (or less, per persona) attractive. This gives us emergent clustering/crowd behaviour for free instead of needing a separate crowd-simulation pass.
 
-$$\text{Utility}' = \text{Utility} \times \left(1 + \kappa \cdot \ln\left(1 + N_{\text{nearby}}\right)\right)$$
+$$ \large \text{Utility}' = \text{Utility} \times \left(1 + \kappa \cdot \ln\left(1 + N\_{\text{nearby}}\right)\right) $$
 
 where $\kappa > 0$ for crowd-driven personas (CASUAL) and $\kappa < 0$ for crowd-averse ones (ELDERLY).
 
@@ -224,7 +226,7 @@ if (impulseScore > IMPULSE_THRESHOLD) {
 
 With those extra additions the utility score would look something like:
 
-$$\text{Utility} = \text{Attractiveness} \times \text{ImpulseWeight} \times \text{DistanceFactor} \times \text{PatienceFactor} \times \text{AffordabilityFactor} \times \text{NoveltyFactor} \times \text{SocialProofFactor}$$
+$$ \large \text{Utility} = \text{Attractiveness} \times \text{ImpulseWeight} \times \text{DistanceFactor} \times \text{PatienceFactor} \times \text{AffordabilityFactor} \times \text{NoveltyFactor} \times \text{SocialProofFactor} $$
 
 And could be infinitely expanded with more factors for more realistic simulation.
 
@@ -240,7 +242,7 @@ And could be infinitely expanded with more factors for more realistic simulation
 
 - **Current State:** Agents iterate through `shoppingList` arrays sequentially (`shoppingList[0]`).
 - **Potential Upgrade:** Replace strict sequential execution with dynamic traveling-salesperson/nearest-neighbor heuristics. At the completion of a dwell cycle, agents evaluate graph distances across all unvisited entries in `shoppingList`, selecting the path with the lowest movement cost:
-  $$N^* = \arg\min_{i \in L} \text{Cost}(\text{Pos}_{\text{current}}, \text{Pos}_i)$$
+  $$ \large N^\* = \arg\min*{i \in L} \text{Cost}(\text{Pos}*{\text{current}}, \text{Pos}\_i) $$
 
 ### 2. Visual Search & Scanning Phase
 
@@ -251,7 +253,7 @@ And could be infinitely expanded with more factors for more realistic simulation
 
 - **Current State:** Patience decays linearly over time as a function of `persona.patienceDecay`.
 - **Potential Upgrade:** Scale patience loss dynamically based on density and velocity restrictions. Multiply decay factors by local crowding metrics ($C$) and movement penalties:
-  $$\Delta \text{Patience} = \text{PatienceDecay} \times \left(1 + \beta \cdot C + \gamma \cdot \max\left(0, 1 - \frac{v_{\text{current}}}{v_{\text{target}}}\right)\right) \Delta t$$
+  $$ \large \Delta \text{Patience} = \text{PatienceDecay} \times \left(1 + \beta \cdot C + \gamma \cdot \max\left(0, 1 - \frac{v*{\text{current}}}{v*{\text{target}}}\right)\right) \Delta t $$
 
 ### 4. Hybrid Machine Learning / RL Integration
 
