@@ -83,7 +83,7 @@ Agents have a concept of only seeing what is in front of them, influencing their
 - **Raycast Line of Sight (LOS):** Ray-box intersection tests against bounding boxes (`SHELF_BOXES`) verify that physical barriers (shelves) do not block sightlines to target fixtures.
 - **Impulse Utility Calculation:** The current impulse buy calculation is very trivial:
 
-  $$ \large \text{Utility} = \text{Attractiveness} \times \text{ImpulseWeight} \times \text{DistanceFactor} \times \text{PatienceFactor} $$
+$$ \large \text{Utility} = \text{Attractiveness} \times \text{ImpulseWeight} \times \text{DistanceFactor} \times \text{PatienceFactor} $$
 
 An impulse divert triggers when this score crosses the baseline threshold ($0.22$). The problem with this utility equation is that a shopper with an empty wallet is just as likely to divert as someone who's just been paid.
 
@@ -253,7 +253,8 @@ And could be infinitely expanded with more factors for more realistic simulation
 
 - **Current State:** Patience decays linearly over time as a function of `persona.patienceDecay`.
 - **Potential Upgrade:** Scale patience loss dynamically based on density and velocity restrictions. Multiply decay factors by local crowding metrics ($C$) and movement penalties:
-  $$ \large \Delta \text{Patience} = \text{PatienceDecay} \times \left(1 + \beta \cdot C + \gamma \cdot \max\left(0, 1 - \frac{v*{\text{current}}}{v*{\text{target}}}\right)\right) \Delta t $$
+
+$$ \large \Delta \text{Patience} = \text{PatienceDecay} \times \left(1 + \beta \cdot C + \gamma \cdot \max\left(0, 1 - \frac{v*{\text{current}}}{v*{\text{target}}}\right)\right) \Delta t $$
 
 ### 4. Hybrid Machine Learning / RL Integration
 
