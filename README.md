@@ -77,7 +77,7 @@ group.rotation.y = THREE.MathUtils.lerp(group.rotation.y, facingAngle, rotSmooth
 
 ### Perception & Dynamic Decision Engine
 
-Agents have a concept of only seeing what is in front of them, influencing their decision making process. Decision loops execute on a staggered variable tick (~$200\text{ms}$) rather than per frame to maintain runtime performance:
+Agents have a concept of only seeing what is in front of them, influencing their decision making process. Decision loops execute on a staggered variable tick ($\sim 200\text{ ms}$) rather than per frame to maintain runtime performance:
 
 - **Field of View (FOV):** Evaluates dot-product angles between agent forward vectors and target vectors ($\theta \le 60^{\circ}$).
 - **Raycast Line of Sight (LOS):** Ray-box intersection tests against bounding boxes (`SHELF_BOXES`) verify that physical barriers (shelves) do not block sightlines to target fixtures.
@@ -242,7 +242,8 @@ And could be infinitely expanded with more factors for more realistic simulation
 
 - **Current State:** Agents iterate through `shoppingList` arrays sequentially (`shoppingList[0]`).
 - **Potential Upgrade:** Replace strict sequential execution with dynamic traveling-salesperson/nearest-neighbor heuristics. At the completion of a dwell cycle, agents evaluate graph distances across all unvisited entries in `shoppingList`, selecting the path with the lowest movement cost:
-  $$ \large N^\* = \arg\min*{i \in L} \text{Cost}(\text{Pos}*{\text{current}}, \text{Pos}\_i) $$
+
+$$ \large N^\* = \arg\min*{i \in L} \text{Cost}(\text{Pos}*{\text{current}}, \text{Pos}\_i) $$
 
 ### 2. Visual Search & Scanning Phase
 
