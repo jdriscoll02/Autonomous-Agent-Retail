@@ -20,6 +20,14 @@ import {
   resolveObstaclePenetration,
   sideBiasFromId,
 } from "../lib/socialForce";
+import {
+  BELIEF_VARIANCE_CEILING,
+  BELIEF_VARIANCE_FLOOR,
+  SIGNAGE_SIGHT_RANGE,
+  createInitialBelief,
+  updateTargetBelief,
+  type MentalMapBelief,
+} from "../lib/cognitiveMap";
 
 interface AgentProps {
   id: string;
@@ -82,6 +90,11 @@ interface AgentRuntimeState {
   goalFixtureId: string | null;
   /** Fixed left/right passing preference, used to break head-on deadlocks. */
   sideBias: number;
+  /** This agent's spatial belief about where each shopping-list fixture is,
+   *  keyed by fixture id — see src/lib/cognitiveMap.ts. Only populated for
+   *  fixtures actually routed to via a belief (not checkout/promo, which are
+   *  always routed to exactly; see believedApproach). */
+  beliefs: Map<string, MentalMapBelief>;
   _seekDir: THREE.Vector3; // scratch, reused every frame to avoid GC churn
   _forward: THREE.Vector3; // scratch
   _accel: THREE.Vector3; // scratch
@@ -90,7 +103,11 @@ interface AgentRuntimeState {
   visibleAgentIds: string[];
 }
 
-function beginRouteToNextGoal(s: AgentRuntimeState) {
+function beginRouteToNextGoal(
+  s: AgentRuntimeState,
+  persona: Persona,
+  agentId: string,
+) {
   const nextId = s.shoppingList[0] ?? FixtureIds.CHECKOUT;
 
   const fixture =
@@ -103,8 +120,32 @@ function beginRouteToNextGoal(s: AgentRuntimeState) {
   s.isImpulseBrowse = false;
   s.goalFixtureId = fixture.id;
 
-  const rawPath = planRoute(s.pos, fixture);
+  // Checkout is a known landmark regardless of how well an agent knows the
+  // store — route to it exactly. Everything else routes to the agent's
+  // current *belief* about where the fixture is, which may be off if they
+  // don't know the layout well (see src/lib/cognitiveMap.ts).
+  const routeTarget = isCheckoutTarget
+    ? fixture
+    : believedApproach(s, fixture, persona, agentId);
+
+  const rawPath = planRoute(s.pos, routeTarget);
   s.routeQueue = smoothPath([s.pos, ...rawPath]);
+}
+
+// Returns a shallow copy of `fixture` with its approachPoint swapped for the
+// agent's current spatial belief, creating that belief on first reference.
+function believedApproach(
+  s: AgentRuntimeState,
+  fixture: FixtureData,
+  persona: Persona,
+  agentId: string,
+): FixtureData {
+  let belief = s.beliefs.get(fixture.id);
+  if (!belief) {
+    belief = createInitialBelief(agentId, fixture, persona);
+    s.beliefs.set(fixture.id, belief);
+  }
+  return { ...fixture, approachPoint: belief.estimatedPos };
 }
 
 function findNearestNavNodeId(point: THREE.Vector3): string {
@@ -261,13 +302,17 @@ function scaledDwell(baseSeconds: number, persona: Persona): number {
   return baseSeconds * THREE.MathUtils.clamp(scale, 0.5, 2.2);
 }
 
-function advanceAfterBrowsing(s: AgentRuntimeState) {
+function advanceAfterBrowsing(
+  s: AgentRuntimeState,
+  persona: Persona,
+  agentId: string,
+) {
   // Only check an item off the list if this browse stop was actually a
   // planned shopping-list item, not an impulse detour to the promo table.
   if (!s.isImpulseBrowse) {
     s.shoppingList.shift();
   }
-  beginRouteToNextGoal(s);
+  beginRouteToNextGoal(s, persona, agentId);
 }
 
 // Builds the full list of waypoints (nav nodes, then the fixture's exact
@@ -400,6 +445,53 @@ function runDecisionTick(
   // an item — not while already committed to browsing/checkout/diverting.
   if (s.macroState !== "SEARCH_ITEM") return;
 
+  // --- COGNITIVE MAP: spot the current goal's signage, correct the route ---
+  // Only relevant while the agent still has an uncertain belief about the
+  // goal — beginRouteToNextGoal never creates one for checkout, and once a
+  // belief converges its variance sticks at BELIEF_VARIANCE_FLOOR, so this
+  // is a single Map lookup + comparison in the common case.
+  const goalFixture = s.goalFixtureId
+    ? FIXTURES_BY_ID.get(s.goalFixtureId)
+    : undefined;
+  const belief = goalFixture && s.beliefs.get(goalFixture.id);
+  if (goalFixture && belief && belief.variance > BELIEF_VARIANCE_FLOOR) {
+    const dist = s.pos.distanceTo(goalFixture.position);
+    _scratchDir.subVectors(goalFixture.position, s.pos);
+    const angle = s._forward.angleTo(_scratchDir);
+
+    if (
+      dist <= SIGNAGE_SIGHT_RANGE &&
+      angle <= AGENT_VISION_FOV_HALF_ANGLE &&
+      hasLineOfSight(s.pos, goalFixture.position)
+    ) {
+      const visualClarity = THREE.MathUtils.clamp(
+        1 - dist / SIGNAGE_SIGHT_RANGE,
+        0.1,
+        1,
+      );
+      const updated = updateTargetBelief(
+        belief,
+        goalFixture.approachPoint,
+        dist,
+        visualClarity,
+      );
+      s.beliefs.set(goalFixture.id, updated);
+
+      // Only re-run Dijkstra when the correction actually points somewhere
+      // new (a different nearest nav node) or the belief just converged —
+      // a refinement that lands on the same node isn't worth a replan.
+      const oldNode = findNearestNavNodeId(belief.estimatedPos);
+      const newNode = findNearestNavNodeId(updated.estimatedPos);
+      if (oldNode !== newNode || updated.variance === BELIEF_VARIANCE_FLOOR) {
+        const rawPath = planRoute(s.pos, {
+          ...goalFixture,
+          approachPoint: updated.estimatedPos,
+        });
+        s.routeQueue = smoothPath([s.pos, ...rawPath]);
+      }
+    }
+  }
+
   const promo = STORE_FIXTURES.find((f) => f.type === "PROMO");
   if (!promo) return;
 
@@ -508,6 +600,7 @@ export const RealisticAgent: React.FC<AgentProps> = ({
       isImpulseBrowse: false,
       goalFixtureId: null,
       sideBias: sideBiasFromId(id),
+      beliefs: new Map(),
       _seekDir: new THREE.Vector3(),
       _forward: new THREE.Vector3(),
       _accel: new THREE.Vector3(),
@@ -515,7 +608,7 @@ export const RealisticAgent: React.FC<AgentProps> = ({
       _obstacleForce: new THREE.Vector3(),
       visibleAgentIds: [],
     };
-    beginRouteToNextGoal(s);
+    beginRouteToNextGoal(s, persona, id);
     stateRef.current = s;
   }
 
@@ -590,7 +683,7 @@ export const RealisticAgent: React.FC<AgentProps> = ({
 
       s.dwellTimer -= dt;
       if (s.dwellTimer <= 0) {
-        advanceAfterBrowsing(s);
+        advanceAfterBrowsing(s, persona, id);
       }
     } else if (s.routeQueue.length > 0) {
       // Retire every waypoint already reached. A loop rather than a single
@@ -707,12 +800,25 @@ export const RealisticAgent: React.FC<AgentProps> = ({
 
     // Direct DOM update, no React re-render.
     if (infoRef.current) {
+      const goalBelief = s.goalFixtureId
+        ? s.beliefs.get(s.goalFixtureId)
+        : undefined;
+      const confidencePct = goalBelief
+        ? Math.round(
+            100 *
+              (1 -
+                (goalBelief.variance - BELIEF_VARIANCE_FLOOR) /
+                  (BELIEF_VARIANCE_CEILING - BELIEF_VARIANCE_FLOOR)),
+          )
+        : null;
+
       infoRef.current.innerHTML = `
         <strong>${id} (${persona.type})</strong><br/>
         State: <span style="color: #38bdf8">${s.macroState}</span><br/>
         Patience: ${(s.patience * 100).toFixed(0)}%
         Visible agents: ${s.visibleAgentIds.length}
         Items left: ${s.shoppingList.length > 0 ? s.shoppingList.length - 1 : 0}
+        ${confidencePct !== null ? `<br/>Path confidence: ${confidencePct}%` : ""}
       `;
     }
   });

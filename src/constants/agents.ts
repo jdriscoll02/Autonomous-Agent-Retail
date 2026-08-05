@@ -15,6 +15,15 @@ export interface Persona {
   speed: number;
   patienceDecay: number;
   impulseWeight: number;
+  /**
+   * 0..1. How well this persona knows *this specific store's* layout —
+   * seeds the initial uncertainty in an agent's belief about where an
+   * unvisited shopping-list item actually is (see `src/lib/cognitiveMap.ts`).
+   * 1 = beelines straight to the right aisle; 0 = the first guess could send
+   * them toward the wrong one entirely, self-correcting once they're close
+   * enough to read the signage.
+   */
+  storeFamiliarity: number;
 }
 
 export const PERSONAS: Record<string, Persona> = {
@@ -24,6 +33,7 @@ export const PERSONAS: Record<string, Persona> = {
     speed: 1.45,
     patienceDecay: 0.0006,
     impulseWeight: 0.1,
+    storeFamiliarity: 0.85, // in and out — a regular who knows exactly where things are
   },
   CASUAL: {
     type: "CASUAL",
@@ -31,6 +41,7 @@ export const PERSONAS: Record<string, Persona> = {
     speed: 1.15,
     patienceDecay: 0.0002,
     impulseWeight: 0.7,
+    storeFamiliarity: 0.55, // shops here sometimes, roughly recalls the layout
   },
   ELDERLY: {
     type: "ELDERLY",
@@ -38,6 +49,7 @@ export const PERSONAS: Record<string, Persona> = {
     speed: 0.85,
     patienceDecay: 0.0001,
     impulseWeight: 0.2,
+    storeFamiliarity: 0.75, // creature of habit, longtime regular
   },
   BARGAIN_HUNTER: {
     type: "BARGAIN_HUNTER",
@@ -45,5 +57,6 @@ export const PERSONAS: Record<string, Persona> = {
     speed: 1.25,
     patienceDecay: 0.0003,
     impulseWeight: 0.9,
+    storeFamiliarity: 0.35, // chases deals across different stores, less fixed on this one's layout
   },
 };
