@@ -28,4 +28,11 @@ export const PERSONAS: Record<string, Persona> = {
     patienceDecay: 0.0001,
     impulseWeight: 0.2,
   },
+  BARGAIN_HUNTER: {
+    type: "BARGAIN_HUNTER",
+    color: "#f59e0b",
+    speed: 0.05,
+    patienceDecay: 0.0003,
+    impulseWeight: 0.9,
+  },
 };

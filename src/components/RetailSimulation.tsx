@@ -2,8 +2,13 @@ import { useRef, useMemo, useState } from "react";
 import { Canvas } from "@react-three/fiber";
 import { OrbitControls, Text } from "@react-three/drei";
 import * as THREE from "three";
-import { PERSONAS } from "../constants/agents";
-import { NAV_NODE_MAP, NAV_NODES, STORE_FIXTURES } from "../constants/store";
+import { PERSONAS, type Persona } from "../constants/agents";
+import {
+  FixtureIds,
+  NAV_NODE_MAP,
+  NAV_NODES,
+  STORE_FIXTURES,
+} from "../constants/store";
 import { RealisticAgent } from "./RealisticAgent";
 import { SimulationControls } from "./SimulationControls";
 
@@ -72,6 +77,38 @@ export default function RetailSimuation() {
   const simSpeedRef = useRef(1);
   const [showNavGraph, setShowNavGraph] = useState(false);
 
+  function createAgent(
+    persona: Persona,
+    startPos: THREE.Vector3,
+    aisles: string[],
+  ) {
+    return {
+      persona,
+      startPos,
+      // Ensures CHECKOUT is always at the end, preventing duplicates if already passed
+      shoppingList: aisles.includes(FixtureIds.CHECKOUT)
+        ? aisles
+        : [...aisles, FixtureIds.CHECKOUT],
+    };
+  }
+
+  // Simple and clean definitions:
+  const INITIAL_AGENTS = [
+    createAgent(PERSONAS.CASUAL, new THREE.Vector3(-8, 0.75, 6), [
+      FixtureIds.AISLE3,
+      FixtureIds.AISLE5,
+    ]),
+    createAgent(PERSONAS.FOCUSED, new THREE.Vector3(-8, 0.75, 4), [
+      FixtureIds.AISLE1,
+    ]),
+    createAgent(PERSONAS.ELDERLY, new THREE.Vector3(-8, 0.75, 2), [
+      FixtureIds.AISLE2,
+    ]),
+    createAgent(PERSONAS.BARGAIN_HUNTER, new THREE.Vector3(-8, 0.75, 2), [
+      FixtureIds.AISLE4,
+    ]),
+  ];
+
   return (
     <div
       style={{
@@ -92,7 +129,7 @@ export default function RetailSimuation() {
         <directionalLight position={[10, 20, 15]} intensity={1.2} />
         <OrbitControls maxPolarAngle={Math.PI / 2.1} />
 
-        <gridHelper args={[24, 24, "#475569", "#1e293b"]} />
+        <gridHelper args={[42, 42, "#475569", "#1e293b"]} />
 
         {/* Fixtures */}
         {STORE_FIXTURES.map((f) => (
@@ -114,48 +151,14 @@ export default function RetailSimuation() {
         {showNavGraph && <NavGraphOverlay />}
 
         {/* Agents with Shopping Goal Lists */}
-        <RealisticAgent
-          id="A1"
-          persona={PERSONAS.CASUAL}
-          startPos={new THREE.Vector3(-8, 0.75, 6)}
-          shoppingList={["aisle-3", "aisle-5", "checkout"]}
-          simSpeedRef={simSpeedRef}
-        />
-        <RealisticAgent
-          id="A2"
-          persona={PERSONAS.FOCUSED}
-          startPos={new THREE.Vector3(-8, 0.75, 4)}
-          shoppingList={["aisle-1", "checkout"]}
-          simSpeedRef={simSpeedRef}
-        />
-        <RealisticAgent
-          id="A3"
-          persona={PERSONAS.ELDERLY}
-          startPos={new THREE.Vector3(-8, 0.75, 2)}
-          shoppingList={["aisle-2", "checkout"]}
-          simSpeedRef={simSpeedRef}
-        />
-        <RealisticAgent
-          id="A4"
-          persona={PERSONAS.FOCUSED}
-          startPos={new THREE.Vector3(-8, 0.75, 2)}
-          shoppingList={["aisle-3", "checkout"]}
-          simSpeedRef={simSpeedRef}
-        />
-        <RealisticAgent
-          id="A5"
-          persona={PERSONAS.ELDERLY}
-          startPos={new THREE.Vector3(-8, 0.75, 2)}
-          shoppingList={["aisle-5", "checkout"]}
-          simSpeedRef={simSpeedRef}
-        />
-        <RealisticAgent
-          id="A6"
-          persona={PERSONAS.CASUAL}
-          startPos={new THREE.Vector3(-8, 0.75, 2)}
-          shoppingList={["aisle-4", "checkout"]}
-          simSpeedRef={simSpeedRef}
-        />
+        {INITIAL_AGENTS.map((agent, index) => (
+          <RealisticAgent
+            key={index}
+            id={`A${index + 1}`}
+            {...agent}
+            simSpeedRef={simSpeedRef}
+          />
+        ))}
       </Canvas>
     </div>
   );

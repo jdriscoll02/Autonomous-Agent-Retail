@@ -8,6 +8,7 @@ import {
   NAV_NODES,
   NAV_NODE_MAP,
   type FixtureData,
+  FixtureIds,
 } from "../constants/store";
 import type { MacroState } from "../types/types";
 import { useAgentTracker } from "../hooks/useAgentTracker";
@@ -37,7 +38,7 @@ const FIXTURES_BY_ID = new Map(STORE_FIXTURES.map((f) => [f.id, f]));
 // Only full-height shelving blocks sightlines / navigation edges — the promo
 // table and checkout counter are low enough that they don't occlude vision.
 const SHELF_BOXES: THREE.Box3[] = STORE_FIXTURES.filter(
-  (f) => f.type === "SHELF",
+  (f) => f.type === "SHELF" || f.type === "PROMO",
 ).map((f) => new THREE.Box3().setFromCenterAndSize(f.position, f.size));
 
 /* ============================================================================
@@ -56,16 +57,23 @@ interface AgentRuntimeState {
   isImpulseBrowse: boolean; // true if the current browse stop is an unplanned promo visit
   _seekDir: THREE.Vector3; // scratch, reused every frame to avoid GC churn
   _forward: THREE.Vector3; // scratch
+  visibleAgentIds: string[];
 }
 
 function beginRouteToNextGoal(s: AgentRuntimeState) {
-  const nextId = s.shoppingList[0] ?? "checkout";
-  const fixture = FIXTURES_BY_ID.get(nextId) ?? FIXTURES_BY_ID.get("checkout")!;
-  const headingToCheckout =
-    nextId === "checkout" && s.shoppingList.length === 0;
-  s.macroState = headingToCheckout ? "CHECKOUT" : "SEARCH_ITEM";
+  const nextId = s.shoppingList[0] ?? FixtureIds.CHECKOUT;
+
+  const fixture =
+    FIXTURES_BY_ID.get(nextId) ?? FIXTURES_BY_ID.get(FixtureIds.CHECKOUT)!;
+
+  const isCheckoutTarget =
+    fixture.id === FixtureIds.CHECKOUT || fixture.type === "CHECKOUT";
+
+  s.macroState = isCheckoutTarget ? "CHECKOUT" : "SEARCH_ITEM";
   s.isImpulseBrowse = false;
-  s.routeQueue = planRoute(s.pos, fixture);
+
+  const rawPath = planRoute(s.pos, fixture);
+  s.routeQueue = smoothPath([s.pos, ...rawPath]);
 }
 
 function findNearestNavNodeId(point: THREE.Vector3): string {
@@ -133,8 +141,8 @@ function findShortestPath(startId: string, endId: string): string[] {
  * ==========================================================================*/
 const IMPULSE_MAX_RANGE = 7;
 const IMPULSE_FOV_HALF_ANGLE = Math.PI / 3;
-const IMPULSE_THRESHOLD = 0.22;
-const CHECKOUT_PATIENCE_THRESHOLD = 0.15;
+const IMPULSE_THRESHOLD = 0.22; // TODO: This should be at persona level
+const CHECKOUT_PATIENCE_THRESHOLD = 0.15; // TODO: This should be at persona level
 const AISLE_BASE_DWELL = 4.0;
 const PROMO_BASE_DWELL = 3.0;
 const ARRIVAL_RADIUS = 0.5;
@@ -142,8 +150,8 @@ const DECISION_INTERVAL = 0.2; // seconds between AI re-evaluations
 const REFERENCE_SPEED = 2.5; // persona speed treated as "average" pace for dwell scaling
 
 // Used to fake a lightweight version of RVO2
-const PERSONAL_SPACE_RADIUS = 1.2; // distance at which agents start giving way
-const AVOIDANCE_STRENGTH = 10.0; // how aggressively they push apart
+const PERSONAL_SPACE_RADIUS = 1.5; // distance at which agents start giving way
+const AVOIDANCE_STRENGTH = 12.0; // how aggressively they push apart
 function computeAgentAvoidance(
   currentAgentId: string,
   currentPos: THREE.Vector3,
@@ -170,6 +178,62 @@ function computeAgentAvoidance(
 
   return outAvoidForce;
 }
+const _scratchClosestPoint = new THREE.Vector3();
+
+function resolveFixtureCollisions(pos: THREE.Vector3): void {
+  for (const box of SHELF_BOXES) {
+    // Find the closest point on the Box AABB to the agent's center
+    _scratchClosestPoint.copy(pos).clamp(box.min, box.max);
+
+    // Ignore Y axis so agents don't pop up onto top of shelves
+    const dx = pos.x - _scratchClosestPoint.x;
+    const dz = pos.z - _scratchClosestPoint.z;
+    const distSq = dx * dx + dz * dz;
+
+    // If agent center is inside radius, push out along penetration vector
+    if (distSq < PERSONAL_SPACE_RADIUS * PERSONAL_SPACE_RADIUS) {
+      const dist = Math.sqrt(distSq);
+
+      if (dist > 0.0001) {
+        const overlap = PERSONAL_SPACE_RADIUS - dist;
+        pos.x += (dx / dist) * overlap;
+        pos.z += (dz / dist) * overlap;
+      } else {
+        // Fallback: If agent is somehow perfectly centered inside a box, push out X
+        pos.x += PERSONAL_SPACE_RADIUS;
+      }
+    }
+  }
+}
+
+const AGENT_VISION_RANGE = 6;
+const AGENT_VISION_FOV_HALF_ANGLE = Math.PI / 2.2; // ~164° total, roughly human peripheral vision
+function computeVisibleAgents(
+  currentAgentId: string,
+  currentPos: THREE.Vector3,
+  forward: THREE.Vector3,
+  allAgents: Map<string, THREE.Vector3>,
+  outVisibleIds: string[],
+): string[] {
+  outVisibleIds.length = 0;
+
+  allAgents.forEach((otherPos, otherId) => {
+    if (otherId === currentAgentId) return;
+
+    const dist = currentPos.distanceTo(otherPos);
+    if (dist > AGENT_VISION_RANGE) return;
+
+    _scratchDir.subVectors(otherPos, currentPos);
+    const angle = forward.angleTo(_scratchDir);
+    if (angle > AGENT_VISION_FOV_HALF_ANGLE) return;
+
+    if (!hasLineOfSight(currentPos, otherPos)) return;
+
+    outVisibleIds.push(otherId);
+  });
+
+  return outVisibleIds;
+}
 
 // Reusable scratch objects for line-of-sight checks — avoids allocating new
 // vectors/rays every time an agent's decision tick runs.
@@ -177,10 +241,53 @@ const _scratchDir = new THREE.Vector3();
 const _scratchHit = new THREE.Vector3();
 const _scratchRay = new THREE.Ray();
 
+const AVOID_RAYS = [
+  new THREE.Vector3(0, 0, 1), // Center forward
+  new THREE.Vector3(0.5, 0, 0.866).normalize(), // 30 deg Right
+  new THREE.Vector3(-0.5, 0, 0.866).normalize(), // 30 deg Left
+];
+const LOOKAHEAD_DIST = 1.2;
+
+function computeShelfAvoidance(
+  pos: THREE.Vector3,
+  facingQuat: THREE.Quaternion,
+  outForce: THREE.Vector3,
+): THREE.Vector3 {
+  outForce.set(0, 0, 0);
+
+  for (const rayOffset of AVOID_RAYS) {
+    // Rotate ray to match agent orientation
+    _scratchDir.copy(rayOffset).applyQuaternion(facingQuat);
+    _scratchRay.set(pos, _scratchDir);
+
+    for (const box of SHELF_BOXES) {
+      const hit = _scratchRay.intersectBox(box, _scratchHit);
+      if (hit) {
+        const dist = _scratchHit.distanceTo(pos);
+        if (dist < LOOKAHEAD_DIST) {
+          // Calculate pushback strength based on proximity
+          const forceMag = (LOOKAHEAD_DIST - dist) * 8.0;
+
+          // Push perpendicular to the hit normal / away from box center
+          const boxCenter = box.getCenter(_scratchDir);
+          const pushDir = _scratchHit.subVectors(pos, boxCenter);
+          pushDir.y = 0; // Keep movement on 2D floor plane
+          pushDir.normalize().multiplyScalar(forceMag);
+
+          outForce.add(pushDir);
+        }
+      }
+    }
+  }
+
+  return outForce;
+}
+
 function hasLineOfSight(from: THREE.Vector3, to: THREE.Vector3): boolean {
   const dist = from.distanceTo(to);
   _scratchDir.subVectors(to, from).normalize();
   _scratchRay.set(from, _scratchDir);
+  console.log("Has intersect", to);
   for (const box of SHELF_BOXES) {
     const hit = _scratchRay.intersectBox(box, _scratchHit);
     if (hit && _scratchHit.distanceTo(from) < dist - 0.05) {
@@ -215,13 +322,54 @@ function planRoute(
   const startNodeId = findNearestNavNodeId(fromPos);
   const endNodeId = findNearestNavNodeId(fixture.approachPoint);
   const pathIds = findShortestPath(startNodeId, endNodeId);
-  // Skip the start node itself — the agent is already near it, so heading
-  // straight for the *next* node avoids an unnecessary detour/hitch.
-  const waypoints = pathIds
-    .slice(1)
-    .map((id) => NAV_NODE_MAP.get(id)!.position.clone());
+
+  const waypoints: THREE.Vector3[] = [];
+
+  // Check if we can skip the start node safely
+  let startIndex = 0;
+  if (pathIds.length > 1) {
+    // const firstNodePos = NAV_NODE_MAP.get(pathIds[0])!.position;
+    const secondNodePos = NAV_NODE_MAP.get(pathIds[1])!.position;
+
+    // If we have line of sight to the 2nd node, skip the 1st node
+    if (hasLineOfSight(fromPos, secondNodePos)) {
+      startIndex = 1;
+    }
+  }
+
+  for (let i = startIndex; i < pathIds.length; i++) {
+    waypoints.push(NAV_NODE_MAP.get(pathIds[i])!.position.clone());
+  }
+
+  // Final destination
   waypoints.push(fixture.approachPoint.clone());
   return waypoints;
+}
+
+// Smooths out Dijkstras path finding to cut corners where possible
+function smoothPath(path: THREE.Vector3[]): THREE.Vector3[] {
+  if (path.length <= 2) return path;
+
+  const smoothed: THREE.Vector3[] = [path[0]];
+  let currentIdx = 0;
+
+  while (currentIdx < path.length - 1) {
+    let furthestVisible = currentIdx + 1;
+
+    // Look as far ahead down the waypoint list as possible
+    for (let i = currentIdx + 2; i < path.length; i++) {
+      if (hasLineOfSight(path[currentIdx], path[i])) {
+        furthestVisible = i;
+      } else {
+        break; // Stop checking once line-of-sight is broken by a shelf
+      }
+    }
+
+    smoothed.push(path[furthestVisible]);
+    currentIdx = furthestVisible;
+  }
+
+  return smoothed;
 }
 
 // Runs a few times a second (not every frame) — decides whether to force a
@@ -230,7 +378,54 @@ function runDecisionTick(
   s: AgentRuntimeState,
   persona: Persona,
   agentQuaternion: THREE.Quaternion,
+  agentId: string,
+  allAgents: Map<string, THREE.Vector3>,
 ) {
+  if (s.macroState === "ABANDON") return;
+
+  s._forward.set(0, 0, 1).applyQuaternion(agentQuaternion);
+  computeVisibleAgents(
+    agentId,
+    s.pos,
+    s._forward,
+    allAgents,
+    s.visibleAgentIds,
+  );
+
+  // --- ABANDONMENT CHECK ---
+  // If patience is low AND they are heading to checkout (or contemplating checkout),
+  // check if checkout is too crowded.
+  if (
+    s.patience < CHECKOUT_PATIENCE_THRESHOLD &&
+    (s.macroState === "CHECKOUT" || s.shoppingList.length === 0)
+  ) {
+    const checkoutFixture = FIXTURES_BY_ID.get(FixtureIds.CHECKOUT);
+
+    // Count how many total agents are crowding around the checkout counter (e.g., within 3.5 units)
+    let agentsAtCheckout = 0;
+    if (checkoutFixture) {
+      allAgents.forEach((otherPos, otherId) => {
+        if (
+          otherId !== agentId &&
+          otherPos.distanceTo(checkoutFixture.position) < 3.5
+        ) {
+          agentsAtCheckout++;
+        }
+      });
+    }
+
+    // If patience is depleted and checkout is congested, abandon ship
+    if (agentsAtCheckout >= 2 && s.visibleAgentIds.length >= 2) {
+      // TODO: We should add a queue system here to weight abandon chance
+      const exitFixture = FIXTURES_BY_ID.get(FixtureIds.EXIT);
+      s.macroState = "ABANDON";
+      s.isImpulseBrowse = false;
+      s.shoppingList = []; // Clear list so no more items are processed
+      s.routeQueue = exitFixture ? planRoute(s.pos, exitFixture) : [];
+      return;
+    }
+  }
+
   // Patience override: once it runs low, abandon the list and head to the
   // register. We let an in-progress browse finish rather than yank the agent
   // away mid-pick.
@@ -253,7 +448,6 @@ function runDecisionTick(
   const distToPromo = promo.position.distanceTo(s.pos);
   if (distToPromo > IMPULSE_MAX_RANGE) return;
 
-  s._forward.set(0, 0, 1).applyQuaternion(agentQuaternion);
   s._seekDir.subVectors(promo.position, s.pos);
   const angleToPromo = s._forward.angleTo(s._seekDir);
   if (angleToPromo > IMPULSE_FOV_HALF_ANGLE) return; // outside field of view
@@ -288,7 +482,7 @@ function runDecisionTick(
 function beginForcedCheckout(s: AgentRuntimeState) {
   s.macroState = "CHECKOUT";
   s.isImpulseBrowse = false;
-  s.routeQueue = planRoute(s.pos, FIXTURES_BY_ID.get("checkout")!);
+  s.routeQueue = planRoute(s.pos, FIXTURES_BY_ID.get(FixtureIds.CHECKOUT)!);
 }
 
 function handleArrival(s: AgentRuntimeState, persona: Persona) {
@@ -342,6 +536,7 @@ export const RealisticAgent: React.FC<AgentProps> = ({
       isImpulseBrowse: false,
       _seekDir: new THREE.Vector3(),
       _forward: new THREE.Vector3(),
+      visibleAgentIds: [],
     };
     beginRouteToNextGoal(s);
     stateRef.current = s;
@@ -370,15 +565,31 @@ export const RealisticAgent: React.FC<AgentProps> = ({
     s.decisionTimer -= dt;
     if (s.decisionTimer <= 0) {
       s.decisionTimer = DECISION_INTERVAL + Math.random() * 0.1;
-      runDecisionTick(s, persona, group.quaternion);
+      runDecisionTick(s, persona, group.quaternion, id, agentMapRef.current);
     }
 
     // ---- "Body": dwell at a fixture, or walk the current route ----
     if (s.macroState === "BROWSE_FIXTURE") {
       // Visually rotate agent as they browse
+      // Scales Math.sin output [-1, 1] into [0.05, 0.3]
+      const minVariance = 0.05;
+      const maxVariance = 0.3;
+      const time = performance.now() * 0.001; // convert to seconds
+
+      // Layer two sine waves at non-integer frequencies for pseudo-randomness
+      const rawNoise = (Math.sin(time * 0.7) + Math.sin(time * 1.3)) * 0.5; // [-1, 1]
+      const normalizedNoise = (rawNoise + 1) / 2; // [0, 1]
+
+      const randomLookVariance = THREE.MathUtils.lerp(
+        minVariance,
+        maxVariance,
+        normalizedNoise,
+      );
+
       const lookPhase = (performance.now() / 600) % (Math.PI * 2);
       const browseBaseYaw = 1;
-      group.rotation.y = browseBaseYaw + Math.sin(lookPhase) * 0.25;
+      group.rotation.y =
+        browseBaseYaw + Math.sin(lookPhase) * randomLookVariance;
 
       s.dwellTimer -= dt;
       if (s.dwellTimer <= 0) {
@@ -395,7 +606,7 @@ export const RealisticAgent: React.FC<AgentProps> = ({
         }
       } else {
         // Seek steering, with persona.speed treated as "units/sec" (scaled
-        // by FRAME_RATE_BASELINE — see comment on that constant above).
+        // by FRAME_RATE_BASELINE).
         s._seekDir
           .subVectors(target, s.pos)
           .normalize()
@@ -408,8 +619,14 @@ export const RealisticAgent: React.FC<AgentProps> = ({
           _scratchDir,
         );
 
+        const shelfAvoidForce = computeShelfAvoidance(
+          s.pos,
+          group.quaternion,
+          new THREE.Vector3(),
+        );
+
         // Blend Preferred Velocity + Avoidance Velocity (Truncate to max speed)
-        s._seekDir.add(avoidForce);
+        s._seekDir.add(avoidForce).add(shelfAvoidForce);
         if (
           s._seekDir.lengthSq() >
           (persona.speed * FRAME_RATE_BASELINE) ** 2
@@ -422,6 +639,9 @@ export const RealisticAgent: React.FC<AgentProps> = ({
         const velSmoothing = frameLerpAlpha(0.1, dt);
         s.vel.lerp(s._seekDir, velSmoothing);
         s.pos.addScaledVector(s.vel, dt);
+
+        resolveFixtureCollisions(s.pos);
+
         group.position.copy(s.pos);
 
         if (s.vel.lengthSq() > 0.0001) {
@@ -446,6 +666,8 @@ export const RealisticAgent: React.FC<AgentProps> = ({
         <strong>${id} (${persona.type})</strong><br/>
         State: <span style="color: #38bdf8">${s.macroState}</span><br/>
         Patience: ${(s.patience * 100).toFixed(0)}%
+        Visible agents: ${s.visibleAgentIds.length}
+        Items left: ${s.shoppingList.length > 0 ? s.shoppingList.length - 1 : 0}
       `;
     }
   });
