@@ -8,9 +8,67 @@ This technical overview details the architecture, behavioural mechanics, visual 
 
 The system simulates shopper behavior using a decoupled architecture that separates high-level decision-making from frame-by-frame steering and movement.
 
-![Mermaid diagram of architecture](/public/image.png)
+```mermaid
+flowchart TD
+    CTRL["Simulation Controls<br/>simSpeedRef — pause, sim speed"]
+    STATIC["Static Store Data<br/>NAV_NODES, STORE_FIXTURES"]
 
-See mermaid diagram attached for more.
+    subgraph TRACKER["Shared Spatial Tracker (useAgentTracker)"]
+        MAP["Map&lt;agentId, AgentKinematics&gt;<br/>registered once on mount, held by reference —<br/>position &amp; velocity mutated in place every frame"]
+    end
+
+    subgraph DECISION["Decision Tick — staggered, ~200ms per agent"]
+        PERCEPT["Perception<br/>FOV cone + raycast line-of-sight<br/>computeVisibleAgents"]
+        PATIENCE["Patience &amp; Abandonment<br/>checkout congestion, threshold overrides"]
+        COGMAP["Cognitive Map<br/>sight goal fixture → Bayesian belief update<br/>src/lib/cognitiveMap.ts"]
+        IMPULSE["Impulse Utility Score<br/>Attractiveness × ImpulseWeight ×<br/>DistanceFactor × PatienceFactor"]
+        FSM["Macro FSM<br/>SEARCH_ITEM / IMPULSE_DIVERT /<br/>BROWSE_FIXTURE / CHECKOUT / ABANDON"]
+
+        PERCEPT --> PATIENCE --> COGMAP --> IMPULSE --> FSM
+    end
+
+    subgraph PATHING["Pathfinding — on goal change or belief correction"]
+        DIJKSTRA["Dijkstra over NAV_NODES<br/>findShortestPath"]
+        SMOOTH["smoothPath<br/>line-of-sight corner cutting"]
+        DIJKSTRA --> SMOOTH
+    end
+
+    subgraph STEER["Local Steering — every frame, src/lib/socialForce.ts"]
+        GOAL["Goal Attraction<br/>(v_pref − v) / relaxationTime"]
+        SOCIAL["Power-Law Agent Repulsion<br/>time-to-collision force, vision-weighted"]
+        OBSTACLE["Power-Law Obstacle Repulsion<br/>nearest fixture AABB surface point"]
+        INTEGRATE["Semi-implicit Euler Integration<br/>v += a·dt, pos += v·dt"]
+        CONTACT["Hard Contact Backstop<br/>resolveAgentOverlap / resolveObstaclePenetration"]
+
+        GOAL --> INTEGRATE
+        SOCIAL --> INTEGRATE
+        OBSTACLE --> INTEGRATE
+        INTEGRATE --> CONTACT
+    end
+
+    subgraph OUT["Render &amp; Debug Output — every frame"]
+        THREE["Three.js Scene Graph<br/>group.position / rotation mutated directly"]
+        DOM["Direct DOM Stats Card<br/>state, patience, path confidence % —<br/>infoRef.innerHTML, bypasses React re-render"]
+    end
+
+    CTRL --> DECISION
+    CTRL --> STEER
+    STATIC --> PATHING
+    STATIC --> STEER
+
+    FSM -->|"new goal"| PATHING
+    COGMAP -->|"route correction"| PATHING
+    PATHING -->|"routeQueue"| STEER
+
+    MAP -->|"neighbour kinematics"| PERCEPT
+    MAP -->|"neighbour kinematics"| SOCIAL
+    CONTACT -.->|"pos &amp; vel mutated in place"| MAP
+
+    CONTACT --> THREE
+    DECISION -.->|"debug readout"| DOM
+
+    STEER -.->|"next frame"| DECISION
+```
 
 ## Core Systems Breakdown
 
@@ -40,7 +98,7 @@ Each field feeds a different subsystem, rather than being cosmetic flavour text:
 - `persona.speed` is a real walking pace in **m/s**. It's consumed directly, unscaled, in two places: as the target magnitude for the goal-attraction term inside the power-law steering force (see Kinematics & Spatial Avoidance below), and via `scaledDwell`'s inverse relationship for dwell duration — a slower persona lingers proportionally longer at a fixture.
 - `persona.patienceDecay` sets the rate at which `patience` bleeds down toward `CHECKOUT_PATIENCE_THRESHOLD`, so it indirectly determines how much of a shopping list a persona typically completes before abandoning it.
 - `persona.impulseWeight` is a direct multiplicative term in the impulse-utility score, so it's the single strongest lever for how promo-susceptible a persona is.
-- `persona.storeFamiliarity` (0..1) seeds how wide an agent's *initial guess* is at an unvisited shopping-list fixture's location — see Cognitive Mapping & Spatial Uncertainty below. It's the only trait that affects pathing itself rather than movement or decision-making.
+- `persona.storeFamiliarity` (0..1) seeds how wide an agent's _initial guess_ is at an unvisited shopping-list fixture's location — see Cognitive Mapping & Spatial Uncertainty below. It's the only trait that affects pathing itself rather than movement or decision-making.
 
 Personas can be scaled infinitely, as can their preferred behaviours. If the project ever requires shoppers to be classified into groups, this would be the best way to do it using a classification model. Values for preferred behaviour could be modelled using some form of regression model (ex. linear, quadratic etc). An LLM will be able to expand on this idea.
 
@@ -189,7 +247,9 @@ export function updateTargetBelief(
 
 **3. The sighting gate.** A correction only fires when the current goal fixture is within signage range, inside the agent's forward cone, and not blocked by a shelf — reusing the same FOV/line-of-sight primitives as Perception & Dynamic Decision Engine below, but against a wider range constant (`SIGNAGE_SIGHT_RANGE = 10`, versus 6 for spotting another person), since store signage is built to be legible from further away than a face is recognisable:
 
-$$ \large \text{clarity} = \text{clamp}\left(1 - \frac{d}{\text{SIGNAGE\_SIGHT\_RANGE}},\ 0.1,\ 1\right) $$
+$$ \large \text{clarity} = \text{clamp}\left(1 - \frac{d}{d\_{\max}},\ 0.1,\ 1\right) $$
+
+where $d\_{\max}$ is `SIGNAGE_SIGHT_RANGE`.
 
 ```Typescript
 const belief = s.beliefs.get(goalFixture.id);
@@ -231,12 +291,12 @@ Checkout and promo fixtures are deliberately excluded — checkout is a landmark
 
 **Persona-level familiarity:**
 
-| Persona          | `storeFamiliarity` | Reads as                                              |
-| ---------------- | ------------------- | ------------------------------------------------------ |
-| FOCUSED          | 0.85                 | Regular, beelines — first guess is already close       |
-| ELDERLY          | 0.75                 | Longtime creature of habit                              |
-| CASUAL           | 0.55                 | Shops here sometimes, roughly recalls the layout        |
-| BARGAIN_HUNTER   | 0.35                 | Chases deals across different stores, this one's layout isn't fixed in memory |
+| Persona        | `storeFamiliarity` | Reads as                                                                      |
+| -------------- | ------------------ | ----------------------------------------------------------------------------- |
+| FOCUSED        | 0.85               | Regular, beelines — first guess is already close                              |
+| ELDERLY        | 0.75               | Longtime creature of habit                                                    |
+| CASUAL         | 0.55               | Shops here sometimes, roughly recalls the layout                              |
+| BARGAIN_HUNTER | 0.35               | Chases deals across different stores, this one's layout isn't fixed in memory |
 
 The emergent effect: a BARGAIN_HUNTER can plausibly beeline for the wrong aisle first, wander, and visibly correct once close enough to read the signage — a FOCUSED shopper's belief starts close enough to the truth that the correction is barely noticeable. Both are watchable live via the "Path confidence %" line on each agent's debug card, which reads out `belief.variance` normalised between the floor and ceiling.
 
