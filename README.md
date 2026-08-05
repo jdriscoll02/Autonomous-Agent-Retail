@@ -40,6 +40,7 @@ Each field feeds a different subsystem, rather than being cosmetic flavour text:
 - `persona.speed` is a real walking pace in **m/s**. It's consumed directly, unscaled, in two places: as the target magnitude for the goal-attraction term inside the power-law steering force (see Kinematics & Spatial Avoidance below), and via `scaledDwell`'s inverse relationship for dwell duration — a slower persona lingers proportionally longer at a fixture.
 - `persona.patienceDecay` sets the rate at which `patience` bleeds down toward `CHECKOUT_PATIENCE_THRESHOLD`, so it indirectly determines how much of a shopping list a persona typically completes before abandoning it.
 - `persona.impulseWeight` is a direct multiplicative term in the impulse-utility score, so it's the single strongest lever for how promo-susceptible a persona is.
+- `persona.storeFamiliarity` (0..1) seeds how wide an agent's *initial guess* is at an unvisited shopping-list fixture's location — see Cognitive Mapping & Spatial Uncertainty below. It's the only trait that affects pathing itself rather than movement or decision-making.
 
 Personas can be scaled infinitely, as can their preferred behaviours. If the project ever requires shoppers to be classified into groups, this would be the best way to do it using a classification model. Values for preferred behaviour could be modelled using some form of regression model (ex. linear, quadratic etc). An LLM will be able to expand on this idea.
 
@@ -112,6 +113,132 @@ function findShortestPath(startId: string, endId: string): string[] {
 
 - **Corner-Cutting (`smoothPath`):** Dijkstra's output is constrained to graph edges, which visibly zig-zags through intermediate nodes even when a straighter line is walkable. A post-pass greedily string-pulls the route: from each waypoint it raycasts forward (`hasLineOfSight`, the same ray-vs-shelf-AABB test used for perception) to find the furthest-out node still reachable in a straight line, and drops everything in between.
 - Not necessarily the best approach at pathing, as humans are not optimised pathing machines. A Graph Neural Network (GNN) could be a more solid approach in the long term since we could train agents to more accurately make decisions based on pathing limitations and store congestion.
+- One caveat on "target locations" above: for a shopping-list item, what gets fed into `findNearestNavNodeId`/`findShortestPath` is not always the fixture's true `approachPoint`. See Cognitive Mapping & Spatial Uncertainty immediately below — Dijkstra itself is unchanged, but for most goals what it's asked to route to is now a belief, not the ground truth.
+
+### Cognitive Mapping & Spatial Uncertainty
+
+Dijkstra routing to a fixture's exact `approachPoint` implies an agent has perfect global knowledge of the store — it always knows precisely where "aisle 3" is the instant it's assigned as a goal. Real shoppers don't work like that. They know roughly where "the aisle with X" is, wander toward the general area, and only lock on once they're close enough to read the aisle signage. `src/lib/cognitiveMap.ts` models that gap as a per-fixture Gaussian belief that the agent routes to instead of the ground truth, refining it — and its route — as it gets a clearer look:
+
+$$ \large \text{belief} \sim \mathcal{N}(\boldsymbol{\mu}\_{\text{belief}},\ \boldsymbol{\Sigma}\_{\text{belief}}) $$
+
+The implementation collapses $\boldsymbol{\Sigma}\_{\text{belief}}$ to a single scalar variance (isotropic circular uncertainty) rather than a full 2×2 covariance matrix — a deliberate simplification, reasonable on a flat, open-plan store floor where there's no structural reason to be more uncertain along one axis than the other.
+
+**1. Seeding the belief.** `persona.storeFamiliarity` (0..1, see Personas above) sets how wide an agent's first guess is, interpolated between a floor (even a regular isn't pixel-perfect) and a ceiling (enough to plausibly send a stranger toward the wrong aisle, not across the whole store):
+
+$$ \large \sigma\_{\text{belief}}^{(0)} = \text{lerp}\big(\sigma\_{\max},\ \sigma\_{\min},\ \text{familiarity}\big) $$
+
+The initial position is the true `approachPoint` plus a 2D Gaussian offset sampled at that $\sigma$. That sample has to be reproducible — same agent, same fixture, same run — rather than drawn from `Math.random()`, both for debuggability and because belief creation happens lazily on the same render-time path as the rest of an agent's initial state, where React's purity rules forbid `Math.random()` outright. So the "randomness" is a deterministic hash seeded off `agentId:fixtureId`, fed through a small PRNG and a Box-Muller transform:
+
+```Typescript
+function sampleGaussianOffset2D(seed: string, sigma: number): THREE.Vector3 {
+  const rng = mulberry32(hashSeed(seed)); // deterministic PRNG, not Math.random
+  const u1 = Math.max(rng(), 1e-6);
+  const u2 = rng();
+  const mag = Math.sqrt(-2 * Math.log(u1)) * sigma; // Box-Muller
+  const angle = u2 * Math.PI * 2;
+  return new THREE.Vector3(mag * Math.cos(angle), 0, mag * Math.sin(angle));
+}
+
+export function createInitialBelief(agentId: string, fixture: FixtureData, persona: Persona): MentalMapBelief {
+  const variance = THREE.MathUtils.lerp(
+    BELIEF_VARIANCE_CEILING,
+    BELIEF_VARIANCE_FLOOR,
+    THREE.MathUtils.clamp(persona.storeFamiliarity, 0, 1),
+  );
+  const offset = sampleGaussianOffset2D(`${agentId}:${fixture.id}:belief`, variance);
+  return {
+    fixtureId: fixture.id,
+    estimatedPos: fixture.approachPoint.clone().add(offset),
+    variance,
+  };
+}
+```
+
+**2. Correcting the belief.** Spotting a fixture's signage feeds a Kalman-style update: the belief is pulled toward the observed position by a gain $K$ that weighs how uncertain the belief already was against how trustworthy this particular sighting is, and its variance shrinks by the same factor:
+
+$$ \large K = \frac{\sigma\_{\text{belief}}^2}{\sigma\_{\text{belief}}^2 + \sigma\_{\text{sensor}}^2} \qquad\qquad \boldsymbol{\mu}\_{\text{new}} = \boldsymbol{\mu} + K(\vec{x}\_{\text{sign}} - \boldsymbol{\mu}) \qquad\qquad \sigma\_{\text{new}}^2 = (1-K)\,\sigma\_{\text{belief}}^2 $$
+
+$\sigma\_{\text{sensor}}$ stands in for how much to trust the sighting itself — a distant, oblique glimpse should barely move the belief, while a close, square-on one should all but confirm the true position outright:
+
+$$ \large \sigma\_{\text{sensor}} = \max\big(0.1,\ d\_{\text{sight}} \cdot (1 - \text{clarity})\big) $$
+
+```Typescript
+export function updateTargetBelief(
+  belief: MentalMapBelief,
+  observedPos: THREE.Vector3,
+  sightDistance: number,
+  visualClarity: number,
+): MentalMapBelief {
+  const sensorNoise = Math.max(0.1, sightDistance * (1 - visualClarity));
+  const kalmanGain = belief.variance / (belief.variance + sensorNoise);
+
+  const estimatedPos = belief.estimatedPos.clone().lerp(observedPos, kalmanGain);
+  const variance = Math.max(BELIEF_VARIANCE_FLOOR, (1 - kalmanGain) * belief.variance);
+
+  // A textbook Kalman filter's variance only ever asymptotically approaches
+  // zero. Once it's collapsed to the floor here, treat the sighting as exact
+  // instead — at that distance the agent can clearly read the sign.
+  const converged = variance <= BELIEF_VARIANCE_FLOOR;
+  return {
+    fixtureId: belief.fixtureId,
+    estimatedPos: converged ? observedPos.clone() : estimatedPos,
+    variance,
+  };
+}
+```
+
+**3. The sighting gate.** A correction only fires when the current goal fixture is within signage range, inside the agent's forward cone, and not blocked by a shelf — reusing the same FOV/line-of-sight primitives as Perception & Dynamic Decision Engine below, but against a wider range constant (`SIGNAGE_SIGHT_RANGE = 10`, versus 6 for spotting another person), since store signage is built to be legible from further away than a face is recognisable:
+
+$$ \large \text{clarity} = \text{clamp}\left(1 - \frac{d}{\text{SIGNAGE\_SIGHT\_RANGE}},\ 0.1,\ 1\right) $$
+
+```Typescript
+const belief = s.beliefs.get(goalFixture.id);
+if (belief && belief.variance > BELIEF_VARIANCE_FLOOR) {
+  const dist = s.pos.distanceTo(goalFixture.position);
+  const angle = s._forward.angleTo(toGoalFixture);
+
+  if (dist <= SIGNAGE_SIGHT_RANGE && angle <= AGENT_VISION_FOV_HALF_ANGLE && hasLineOfSight(s.pos, goalFixture.position)) {
+    const visualClarity = THREE.MathUtils.clamp(1 - dist / SIGNAGE_SIGHT_RANGE, 0.1, 1);
+    const updated = updateTargetBelief(belief, goalFixture.approachPoint, dist, visualClarity);
+    s.beliefs.set(goalFixture.id, updated);
+
+    // Only worth a Dijkstra re-run when the correction points somewhere new
+    // (a different nearest nav node) or the belief just converged — a
+    // refinement landing on the same node isn't worth a replan.
+    if (nearestNode(belief.estimatedPos) !== nearestNode(updated.estimatedPos) || updated.variance === BELIEF_VARIANCE_FLOOR) {
+      s.routeQueue = smoothPath([s.pos, ...planRoute(s.pos, { ...goalFixture, approachPoint: updated.estimatedPos })]);
+    }
+  }
+}
+```
+
+Once `belief.variance` reads exactly `BELIEF_VARIANCE_FLOOR`, this whole block is skipped on future ticks for that fixture — the guard on the outer `if` doubles as the "agent has fully identified this fixture" signal, so a converged belief costs nothing beyond one Map lookup per tick.
+
+**4. Routing to the belief, not the truth.** The believed position is spliced into the existing pathfinding pipeline completely unchanged — `planRoute` and `findShortestPath` have no idea whether the `FixtureData` they were handed is real or a shallow clone with a swapped `approachPoint`:
+
+```Typescript
+function believedApproach(s: AgentRuntimeState, fixture: FixtureData, persona: Persona, agentId: string): FixtureData {
+  let belief = s.beliefs.get(fixture.id);
+  if (!belief) {
+    belief = createInitialBelief(agentId, fixture, persona);
+    s.beliefs.set(fixture.id, belief);
+  }
+  return { ...fixture, approachPoint: belief.estimatedPos };
+}
+```
+
+Checkout and promo fixtures are deliberately excluded — checkout is a landmark every shopper knows regardless of how well they know the rest of the layout, and a promo diversion is only ever triggered once the agent has already visually spotted the promo table (see the impulse-utility check below), so there's nothing left uncertain about its position by the time a route to it gets planned.
+
+**Persona-level familiarity:**
+
+| Persona          | `storeFamiliarity` | Reads as                                              |
+| ---------------- | ------------------- | ------------------------------------------------------ |
+| FOCUSED          | 0.85                 | Regular, beelines — first guess is already close       |
+| ELDERLY          | 0.75                 | Longtime creature of habit                              |
+| CASUAL           | 0.55                 | Shops here sometimes, roughly recalls the layout        |
+| BARGAIN_HUNTER   | 0.35                 | Chases deals across different stores, this one's layout isn't fixed in memory |
+
+The emergent effect: a BARGAIN_HUNTER can plausibly beeline for the wrong aisle first, wander, and visibly correct once close enough to read the signage — a FOCUSED shopper's belief starts close enough to the truth that the correction is barely noticeable. Both are watchable live via the "Path confidence %" line on each agent's debug card, which reads out `belief.variance` normalised between the floor and ceiling.
 
 ### Kinematics & Spatial Avoidance
 
