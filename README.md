@@ -37,7 +37,7 @@ Persona traits are the primary source of behavioural variance across otherwise-i
 
 Each field feeds a different subsystem, rather than being cosmetic flavour text:
 
-- `persona.speed` is a real walking pace in **m/s** (previously an arbitrary per-frame-at-60fps unit multiplied out by `FRAME_RATE_BASELINE`; that scaling is gone). It's consumed directly, unscaled, in two places: as the target magnitude for the goal-attraction term inside the power-law steering force (see Kinematics & Spatial Avoidance below), and via `scaledDwell`'s inverse relationship for dwell duration — a slower persona lingers proportionally longer at a fixture.
+- `persona.speed` is a real walking pace in **m/s**. It's consumed directly, unscaled, in two places: as the target magnitude for the goal-attraction term inside the power-law steering force (see Kinematics & Spatial Avoidance below), and via `scaledDwell`'s inverse relationship for dwell duration — a slower persona lingers proportionally longer at a fixture.
 - `persona.patienceDecay` sets the rate at which `patience` bleeds down toward `CHECKOUT_PATIENCE_THRESHOLD`, so it indirectly determines how much of a shopping list a persona typically completes before abandoning it.
 - `persona.impulseWeight` is a direct multiplicative term in the impulse-utility score, so it's the single strongest lever for how promo-susceptible a persona is.
 
@@ -45,7 +45,7 @@ Personas can be scaled infinitely, as can their preferred behaviours. If the pro
 
 ### Pathfinding & Waypoint Execution
 
-- **Graph Structure:** Fixed static graph defined by `NAV_NODES` and connected via `neighbors` — a sparse spatial graph (~34 nodes) covering aisle heads, cross-aisles, and concourse junctions. Every edge is guaranteed clear of shelf geometry by construction, which is what actually stops agents from cutting through the aisles.
+- **Graph Structure:** Fixed static graph defined by `NAV_NODES` and connected via `neighbors` — a sparse spatial graph (as many as needed to naturally cover store floor) covering aisle heads, cross-aisles, and concourse junctions. Every edge is guaranteed clear of shelf geometry by construction, which is what actually stops agents from cutting through the aisles.
 - **Spatial Mapping:** Incoming target locations map to the closest node using squared-distance comparisons (`findNearestNavNodeId`), avoiding an unnecessary `sqrt` per candidate:
 
 $$ \large v^\* = \arg\min\_{v \in V} \lVert \vec{P}\_v - \vec{P}\_{\text{target}} \rVert^2 $$
@@ -115,11 +115,11 @@ function findShortestPath(startId: string, endId: string): string[] {
 
 ### Kinematics & Spatial Avoidance
 
-Two independent layers combine to produce an agent's final position each frame: a **macro pathing layer** (Dijkstra + waypoints, above) that decides *where* an agent is trying to go, and a **local steering layer** that decides *how* it actually gets there while sharing the floor with other shoppers and the shelving. The steering layer is where all collision handling lives, and — as of this revision — it's a proper force/acceleration model rather than a positional nudge: every function below outputs an acceleration in m/s², which gets integrated into velocity and then position, not a position delta applied directly.
+Two independent layers combine to produce an agent's final position each frame: a **macro pathing layer** (Dijkstra + waypoints, above) that decides _where_ an agent is trying to go, and a **local steering layer** that decides _how_ it actually gets there while sharing the floor with other shoppers and the shelving. The steering layer is where all collision handling lives, and — as of this revision — it's a proper force/acceleration model rather than a positional nudge: every function below outputs an acceleration in m/s², which gets integrated into velocity and then position, not a position delta applied directly.
 
 The local-steering functions live in their own module, `src/lib/socialForce.ts`, decoupled from the agent component so they operate on plain kinematic data (`AgentKinematics { position, velocity, radius }`) rather than reaching into React refs or Three.js scene state.
 
-- **Shared Spatial Tracker:** Agents publish their live kinematics — not just position — to a shared `Map<string, AgentKinematics>` (`useAgentTracker`), holding the object by reference so every agent reads its neighbours' current-frame values with zero copying and no React re-renders. Publishing velocity alongside position is a hard requirement of the model below: collision urgency is judged by *time to collision*, not distance, and that can't be derived from position alone.
+- **Shared Spatial Tracker:** Agents publish their live kinematics — not just position — to a shared `Map<string, AgentKinematics>` (`useAgentTracker`), holding the object by reference so every agent reads its neighbours' current-frame values with zero copying and no React re-renders. Publishing velocity alongside position is a hard requirement of the model below: collision urgency is judged by _time to collision_, not distance, and that can't be derived from position alone.
 
 - **Delta-Time Frame Independence:** Rotation smoothing still scales a per-frame-at-60fps alpha to whatever the real frame delta is:
 
@@ -145,9 +145,7 @@ s.pos.addScaledVector(s.vel, dt); // then integrate velocity into position
 
 #### Power-Law Anticipatory Collision Avoidance
 
-Replaces the previous inverted-distance repulsion ("RVO2-Light", `computeAgentAvoidance`) entirely. That model's problem was using raw separation as its only input: two shoppers walking side-by-side half a metre apart at the same speed generated a repulsion force forever, even though they'd never actually collide. Conversely, two agents six metres apart on a closing, crossing path generated *no* force at all until they were already dangerously close — distance alone can't tell those two situations apart.
-
-The fix — from Karamouzas et al.'s power-law model for pedestrian interaction — is to drive the force from **time-to-collision** ($\tau$) instead of distance. Two people walking in parallel have $\tau = \infty$ and therefore feel zero force, however close they actually are. A path that crosses three seconds out produces an early, gentle steering adjustment well before the agents are anywhere near each other — anticipation instead of last-moment shoving.
+From Karamouzas et al.'s power-law model for pedestrian interaction — is to drive the force from **time-to-collision** ($\tau$) instead of distance. Two people walking in parallel have $\tau = \infty$ and therefore feel zero force, however close they actually are. A path that crosses three seconds out produces an early, gentle steering adjustment well before the agents are anywhere near each other — anticipation instead of last-moment shoving.
 
 **1. Time-to-Collision.** For agent $i$ at $\vec{r}\_i$ moving at $\vec{v}\_i$, against agent $j$ at $\vec{r}\_j$ moving at $\vec{v}\_j$, with combined radius $R = r\_i + r\_j$:
 
@@ -180,13 +178,13 @@ function computeTimeToCollision(rij: THREE.Vector3, vij: THREE.Vector3, R: numbe
 
 **2. Interaction Energy & Force.** Energy follows a power law in $\tau$, decaying beyond a time horizon $\tau_0$ that nobody bothers planning past:
 
-$$ \large E(\tau\_{ij}) = \frac{k}{\tau\_{ij}^{\gamma}}\, e^{-\tau\_{ij}/\tau\_0} $$
+$$ \large E(\tau\_{ij}) = \frac{k}{\tau\_{ij}^{\gamma}}\, e^{-\tau\_{ij}/\tau_0} $$
 
 $k$ is a repulsion-strength constant, $\gamma$ is the power-law exponent (empirical fits to human movement sit around $1.5$–$2.0$), and $\tau_0$ is the planning horizon (a few seconds). The steering force is $-\nabla E$ with respect to the agent's own position; differentiating and applying the chain rule through $\tau_{ij}$ gives:
 
 $$ \large \vec{F}\_{ij} = \left[\frac{k}{\tau\_{ij}^{\gamma+1}}\, e^{-\tau\_{ij}/\tau\_0}\left(\gamma + \frac{\tau\_{ij}}{\tau\_0}\right)\right] \cdot \frac{\vec{r}\_{ij} + \tau\_{ij}\vec{v}\_{ij}}{\sqrt{b^2-4ac}} $$
 
-The bracketed term is the energy gradient's magnitude; the fraction is the direction of steepest increase in $\tau$ — pointing away from where the two agents would actually *touch* at the moment of closest approach, not just away from where the other agent currently stands. That distinction is what produces anticipatory sidestepping instead of reactive shoving:
+The bracketed term is the energy gradient's magnitude; the fraction is the direction of steepest increase in $\tau$ — pointing away from where the two agents would actually _touch_ at the moment of closest approach, not just away from where the other agent currently stands. That distinction is what produces anticipatory sidestepping instead of reactive shoving:
 
 ```Typescript
 const energyGradient =
@@ -204,7 +202,7 @@ magnitude = Math.min(magnitude, maxPairForce); // backstop for near-grazes, d ->
 
 $$ \large \cos(\phi\_{ij}) = \hat{v}\_i \cdot \frac{-\vec{r}\_{ij}}{\lVert\vec{r}\_{ij}\rVert} \qquad\qquad w\_{ij} = \lambda + (1-\lambda)\,\frac{1+\cos(\phi\_{ij})}{2} $$
 
-With $\lambda \approx 0.15$: something dead ahead gets full weight, something directly behind still registers at 15%. This is a separate, continuous weighting from the discrete FOV/LOS gate the decision engine uses (`computeVisibleAgents`, under Perception below) to decide what an agent consciously *notices* for macro decisions — steering reacts to anything inside the $\tau$ horizon regardless of that cone, just weighted down sharply outside it.
+With $\lambda \approx 0.15$: something dead ahead gets full weight, something directly behind still registers at 15%. This is a separate, continuous weighting from the discrete FOV/LOS gate the decision engine uses (`computeVisibleAgents`, under Perception below) to decide what an agent consciously _notices_ for macro decisions — steering reacts to anything inside the $\tau$ horizon regardless of that cone, just weighted down sharply outside it.
 
 **4. Head-on symmetry breaking.** A perfectly head-on encounter produces a force pointing straight back down the agent's own heading — pure braking, with no lateral component to actually get past. Each agent carries a fixed left/right passing preference (`sideBiasFromId`, hashed from its id so it's stable run to run) that nudges the force direction laterally whenever it aligns too closely with $-\hat{v}\_i$, breaking the deadlock the same way two people in a corridor default to passing on consistent sides.
 
@@ -402,7 +400,7 @@ And could be infinitely expanded with more factors for more realistic simulation
 
 ## Performance Optimisations
 
-1. **Zero-Allocation Scratch Objects:** Vector and Ray objects (`_scratchDir`, `_scratchHit`, `_scratchRay`, `_seekDir`, `_forward`, `_accel`, `_agentForce`, `_obstacleForce` in `RealisticAgent.tsx`; `_rij`, `_vij`, `_dir`, `_anchorA`/`_anchorB`, `_forceA`/`_forceB`, `_push` in `socialForce.ts`) are initialised once at module scope, outside the render loops, to eliminate Garbage Collection (GC) overhead. The power-law model runs this arithmetic against every neighbour and every fixture, every frame, per agent — allocation-free was a requirement, not a nicety.
+1. **Zero-Allocation Scratch Objects:** Vector and Ray objects (`_scratchDir`, `_scratchHit`, `_scratchRay`, `_seekDir`, `_forward`, `_accel`, `_agentForce`, `_obstacleForce` in `RealisticAgent.tsx`; `_rij`, `_vij`, `_dir`, `_anchorA`/`_anchorB`, `_forceA`/`_forceB`, `_push` in `socialForce.ts`) are initialised once at module scope, outside the render loops, to eliminate Garbage Collection (GC) overhead. The power-law model runs this arithmetic against every neighbour and every fixture, every frame, per agent — allocation-free is a requirement, not a nicety.
 2. **Bypassing React State for High-Frequency Data:** Real-time agent metadata (patience, macro state, position) directly mutates DOM element innerHTML (`infoRef`) during `useFrame` passes, bypassing React’s reconciler and virtual DOM overhead.
 3. **Ref-Based Global Simulation Speed:** Controls like pause and sim speed pass via mutable `simSpeedRef` references, preventing full React tree re-renders during speed parameter adjustments.
 
