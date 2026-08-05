@@ -1,7 +1,7 @@
 import { createContext } from "react";
-import * as THREE from "three";
+import type { AgentKinematics } from "../types/types";
 
-export type AgentMap = Map<string, THREE.Vector3>;
+export type AgentMap = Map<string, AgentKinematics>;
 
 export const AgentTrackerContext =
   createContext<React.RefObject<AgentMap> | null>(null);

@@ -10,8 +10,16 @@ import {
   type FixtureData,
   FixtureIds,
 } from "../constants/store";
-import type { MacroState } from "../types/types";
+import type { AgentKinematics, MacroState } from "../types/types";
 import { useAgentTracker } from "../hooks/useAgentTracker";
+import type { AgentMap } from "../context/AgentTrackerContext";
+import {
+  computeAgentInteractionForce,
+  computeObstacleForce,
+  resolveAgentOverlap,
+  resolveObstaclePenetration,
+  sideBiasFromId,
+} from "../lib/socialForce";
 
 interface AgentProps {
   id: string;
@@ -35,17 +43,31 @@ function frameLerpAlpha(perFrameAlpha: number, dt: number): number {
 
 const FIXTURES_BY_ID = new Map(STORE_FIXTURES.map((f) => [f.id, f]));
 
-// Only full-height shelving blocks sightlines / navigation edges — the promo
-// table and checkout counter are low enough that they don't occlude vision.
-const SHELF_BOXES: THREE.Box3[] = STORE_FIXTURES.filter(
+// Full-height shelving and the promo stacks block sightlines / navigation
+// edges.
+const SIGHT_BLOCKER_BOXES: THREE.Box3[] = STORE_FIXTURES.filter(
   (f) => f.type === "SHELF" || f.type === "PROMO",
 ).map((f) => new THREE.Box3().setFromCenterAndSize(f.position, f.size));
+
+// Everything an agent can physically walk into. Distinct from the sight
+// blockers above because the checkout counter and exit are solid but short —
+// you can see over them, you just can't walk through them.
+const COLLIDER_BOXES: THREE.Box3[] = STORE_FIXTURES.map((f) =>
+  new THREE.Box3().setFromCenterAndSize(f.position, f.size),
+);
+const COLLIDER_BOX_BY_ID = new Map(
+  STORE_FIXTURES.map((f, i) => [f.id, COLLIDER_BOXES[i]]),
+);
 
 /* ============================================================================
  * AGENT "BRAIN" — pure functions operating on an agent's runtime state.
  * Kept outside the component so the useFrame body stays a thin dispatcher.
  * ==========================================================================*/
 interface AgentRuntimeState {
+  /** Live kinematic state published to the shared tracker. `pos` and `vel`
+   *  below alias `kin.position` / `kin.velocity`, so neighbours always read
+   *  this agent's current-frame values without any copying. */
+  kin: AgentKinematics;
   pos: THREE.Vector3;
   vel: THREE.Vector3;
   patience: number;
@@ -55,8 +77,16 @@ interface AgentRuntimeState {
   decisionTimer: number;
   routeQueue: THREE.Vector3[]; // ordered waypoints for the current trip
   isImpulseBrowse: boolean; // true if the current browse stop is an unplanned promo visit
+  /** Fixture the agent is currently walking up to. Excluded from obstacle
+   *  repulsion so agents can actually reach the shelf they came for. */
+  goalFixtureId: string | null;
+  /** Fixed left/right passing preference, used to break head-on deadlocks. */
+  sideBias: number;
   _seekDir: THREE.Vector3; // scratch, reused every frame to avoid GC churn
   _forward: THREE.Vector3; // scratch
+  _accel: THREE.Vector3; // scratch
+  _agentForce: THREE.Vector3; // scratch
+  _obstacleForce: THREE.Vector3; // scratch
   visibleAgentIds: string[];
 }
 
@@ -71,6 +101,7 @@ function beginRouteToNextGoal(s: AgentRuntimeState) {
 
   s.macroState = isCheckoutTarget ? "CHECKOUT" : "SEARCH_ITEM";
   s.isImpulseBrowse = false;
+  s.goalFixtureId = fixture.id;
 
   const rawPath = planRoute(s.pos, fixture);
   s.routeQueue = smoothPath([s.pos, ...rawPath]);
@@ -147,64 +178,33 @@ const AISLE_BASE_DWELL = 4.0;
 const PROMO_BASE_DWELL = 3.0;
 const ARRIVAL_RADIUS = 0.5;
 const DECISION_INTERVAL = 0.2; // seconds between AI re-evaluations
-const REFERENCE_SPEED = 2.5; // persona speed treated as "average" pace for dwell scaling
+const REFERENCE_SPEED = 1.2; // m/s treated as "average" pace for dwell scaling
 
-// Used to fake a lightweight version of RVO2
-const PERSONAL_SPACE_RADIUS = 1.5; // distance at which agents start giving way
-const AVOIDANCE_STRENGTH = 12.0; // how aggressively they push apart
-function computeAgentAvoidance(
-  currentAgentId: string,
-  currentPos: THREE.Vector3,
-  allAgents: Map<string, THREE.Vector3>, // Store reference to all agents' current positions
-  outAvoidForce: THREE.Vector3,
-): THREE.Vector3 {
-  outAvoidForce.set(0, 0, 0);
-  const tempVec = new THREE.Vector3();
+/* ============================================================================
+ * LOCOMOTION
+ * With the power-law model in place, movement is a proper force integration
+ * rather than a lerp toward a target: the goal contributes an attractive term,
+ * neighbours and fixtures contribute repulsive ones, and the sum accelerates
+ * the agent. Everything below is in real units — metres, seconds, m/s.
+ * ==========================================================================*/
 
-  allAgents.forEach((otherPos, otherId) => {
-    if (otherId === currentAgentId) return;
+/** Physical body radius (matches the capsule mesh, plus a little). */
+const AGENT_RADIUS = 0.34;
 
-    const dist = currentPos.distanceTo(otherPos);
-    if (dist < PERSONAL_SPACE_RADIUS && dist > 0.001) {
-      // Repulsion force scales inversely with distance
-      const overlap = PERSONAL_SPACE_RADIUS - dist;
-      tempVec
-        .subVectors(currentPos, otherPos)
-        .normalize()
-        .multiplyScalar(overlap * AVOIDANCE_STRENGTH);
-      outAvoidForce.add(tempVec);
-    }
-  });
+/** How quickly an agent converges on its preferred velocity. ~0.5s is the
+ *  standard social-force relaxation time for walking pedestrians. */
+const RELAXATION_TIME = 0.45;
 
-  return outAvoidForce;
-}
-const _scratchClosestPoint = new THREE.Vector3();
+/** Ceiling on total acceleration, so a pile-up can't fling anyone. */
+const MAX_ACCELERATION = 30;
 
-function resolveFixtureCollisions(pos: THREE.Vector3): void {
-  for (const box of SHELF_BOXES) {
-    // Find the closest point on the Box AABB to the agent's center
-    _scratchClosestPoint.copy(pos).clamp(box.min, box.max);
+/** Headroom above the persona's comfortable pace for evasive manoeuvres —
+ *  people briefly speed up to cut in front of someone. */
+const MAX_SPEED_MULTIPLIER = 1.35;
 
-    // Ignore Y axis so agents don't pop up onto top of shelves
-    const dx = pos.x - _scratchClosestPoint.x;
-    const dz = pos.z - _scratchClosestPoint.z;
-    const distSq = dx * dx + dz * dz;
-
-    // If agent center is inside radius, push out along penetration vector
-    if (distSq < PERSONAL_SPACE_RADIUS * PERSONAL_SPACE_RADIUS) {
-      const dist = Math.sqrt(distSq);
-
-      if (dist > 0.0001) {
-        const overlap = PERSONAL_SPACE_RADIUS - dist;
-        pos.x += (dx / dist) * overlap;
-        pos.z += (dz / dist) * overlap;
-      } else {
-        // Fallback: If agent is somehow perfectly centered inside a box, push out X
-        pos.x += PERSONAL_SPACE_RADIUS;
-      }
-    }
-  }
-}
+/** Below this speed the velocity vector is too noisy to use as a heading, so
+ *  the vision cone falls back to the mesh's facing direction. */
+const MIN_HEADING_SPEED_SQ = 0.04;
 
 const AGENT_VISION_RANGE = 6;
 const AGENT_VISION_FOV_HALF_ANGLE = Math.PI / 2.2; // ~164° total, roughly human peripheral vision
@@ -212,22 +212,22 @@ function computeVisibleAgents(
   currentAgentId: string,
   currentPos: THREE.Vector3,
   forward: THREE.Vector3,
-  allAgents: Map<string, THREE.Vector3>,
+  allAgents: AgentMap,
   outVisibleIds: string[],
 ): string[] {
   outVisibleIds.length = 0;
 
-  allAgents.forEach((otherPos, otherId) => {
+  allAgents.forEach((other, otherId) => {
     if (otherId === currentAgentId) return;
 
-    const dist = currentPos.distanceTo(otherPos);
+    const dist = currentPos.distanceTo(other.position);
     if (dist > AGENT_VISION_RANGE) return;
 
-    _scratchDir.subVectors(otherPos, currentPos);
+    _scratchDir.subVectors(other.position, currentPos);
     const angle = forward.angleTo(_scratchDir);
     if (angle > AGENT_VISION_FOV_HALF_ANGLE) return;
 
-    if (!hasLineOfSight(currentPos, otherPos)) return;
+    if (!hasLineOfSight(currentPos, other.position)) return;
 
     outVisibleIds.push(otherId);
   });
@@ -241,54 +241,11 @@ const _scratchDir = new THREE.Vector3();
 const _scratchHit = new THREE.Vector3();
 const _scratchRay = new THREE.Ray();
 
-const AVOID_RAYS = [
-  new THREE.Vector3(0, 0, 1), // Center forward
-  new THREE.Vector3(0.5, 0, 0.866).normalize(), // 30 deg Right
-  new THREE.Vector3(-0.5, 0, 0.866).normalize(), // 30 deg Left
-];
-const LOOKAHEAD_DIST = 1.2;
-
-function computeShelfAvoidance(
-  pos: THREE.Vector3,
-  facingQuat: THREE.Quaternion,
-  outForce: THREE.Vector3,
-): THREE.Vector3 {
-  outForce.set(0, 0, 0);
-
-  for (const rayOffset of AVOID_RAYS) {
-    // Rotate ray to match agent orientation
-    _scratchDir.copy(rayOffset).applyQuaternion(facingQuat);
-    _scratchRay.set(pos, _scratchDir);
-
-    for (const box of SHELF_BOXES) {
-      const hit = _scratchRay.intersectBox(box, _scratchHit);
-      if (hit) {
-        const dist = _scratchHit.distanceTo(pos);
-        if (dist < LOOKAHEAD_DIST) {
-          // Calculate pushback strength based on proximity
-          const forceMag = (LOOKAHEAD_DIST - dist) * 8.0;
-
-          // Push perpendicular to the hit normal / away from box center
-          const boxCenter = box.getCenter(_scratchDir);
-          const pushDir = _scratchHit.subVectors(pos, boxCenter);
-          pushDir.y = 0; // Keep movement on 2D floor plane
-          pushDir.normalize().multiplyScalar(forceMag);
-
-          outForce.add(pushDir);
-        }
-      }
-    }
-  }
-
-  return outForce;
-}
-
 function hasLineOfSight(from: THREE.Vector3, to: THREE.Vector3): boolean {
   const dist = from.distanceTo(to);
   _scratchDir.subVectors(to, from).normalize();
   _scratchRay.set(from, _scratchDir);
-  console.log("Has intersect", to);
-  for (const box of SHELF_BOXES) {
+  for (const box of SIGHT_BLOCKER_BOXES) {
     const hit = _scratchRay.intersectBox(box, _scratchHit);
     if (hit && _scratchHit.distanceTo(from) < dist - 0.05) {
       return false; // a shelf sits between the agent and the target
@@ -379,7 +336,7 @@ function runDecisionTick(
   persona: Persona,
   agentQuaternion: THREE.Quaternion,
   agentId: string,
-  allAgents: Map<string, THREE.Vector3>,
+  allAgents: AgentMap,
 ) {
   if (s.macroState === "ABANDON") return;
 
@@ -404,10 +361,10 @@ function runDecisionTick(
     // Count how many total agents are crowding around the checkout counter (e.g., within 3.5 units)
     let agentsAtCheckout = 0;
     if (checkoutFixture) {
-      allAgents.forEach((otherPos, otherId) => {
+      allAgents.forEach((other, otherId) => {
         if (
           otherId !== agentId &&
-          otherPos.distanceTo(checkoutFixture.position) < 3.5
+          other.position.distanceTo(checkoutFixture.position) < 3.5
         ) {
           agentsAtCheckout++;
         }
@@ -421,6 +378,7 @@ function runDecisionTick(
       s.macroState = "ABANDON";
       s.isImpulseBrowse = false;
       s.shoppingList = []; // Clear list so no more items are processed
+      s.goalFixtureId = exitFixture?.id ?? null;
       s.routeQueue = exitFixture ? planRoute(s.pos, exitFixture) : [];
       return;
     }
@@ -475,6 +433,7 @@ function runDecisionTick(
 
   if (impulseScore > IMPULSE_THRESHOLD) {
     s.macroState = "IMPULSE_DIVERT";
+    s.goalFixtureId = promo.id;
     s.routeQueue = planRoute(s.pos, promo);
   }
 }
@@ -482,6 +441,7 @@ function runDecisionTick(
 function beginForcedCheckout(s: AgentRuntimeState) {
   s.macroState = "CHECKOUT";
   s.isImpulseBrowse = false;
+  s.goalFixtureId = FixtureIds.CHECKOUT;
   s.routeQueue = planRoute(s.pos, FIXTURES_BY_ID.get(FixtureIds.CHECKOUT)!);
 }
 
@@ -498,7 +458,15 @@ function handleArrival(s: AgentRuntimeState, persona: Persona) {
   // CHECKOUT arrivals have nowhere further to route to — the agent stops.
 }
 
-const randomDecision = Math.random();
+/** Stable pseudo-random value in [0, 1) derived from an agent id. */
+function unitIntervalFromId(id: string): number {
+  let hash = 2166136261;
+  for (let i = 0; i < id.length; i++) {
+    hash ^= id.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return (hash >>> 0) / 4294967296;
+}
 
 export const RealisticAgent: React.FC<AgentProps> = ({
   id,
@@ -511,45 +479,68 @@ export const RealisticAgent: React.FC<AgentProps> = ({
   const infoRef = useRef<HTMLDivElement>(null);
 
   const agentMapRef = useAgentTracker();
-  // Register and cleanup agent from shared map on mount/unmount
-  useEffect(() => {
-    const currentAgentMap = agentMapRef.current;
-
-    return () => {
-      currentAgentMap?.delete(id);
-    };
-  }, [id, agentMapRef]);
 
   // Lazily initialize the agent's runtime state exactly once (not on every
   // render) and immediately plan its first route.
   const stateRef = useRef<AgentRuntimeState | null>(null);
   if (stateRef.current === null) {
+    // pos/vel alias the kinematics vectors rather than copying them, so
+    // whatever this agent writes is immediately visible to every neighbour
+    // reading the shared tracker.
+    const kin: AgentKinematics = {
+      position: startPos.clone(),
+      velocity: new THREE.Vector3(),
+      radius: AGENT_RADIUS,
+    };
     const s: AgentRuntimeState = {
-      pos: startPos.clone(),
-      vel: new THREE.Vector3(),
+      kin,
+      pos: kin.position,
+      vel: kin.velocity,
       patience: 1,
       macroState: "SEARCH_ITEM",
       shoppingList: [...shoppingList],
       dwellTimer: 0,
-      decisionTimer: randomDecision * DECISION_INTERVAL, // stagger agents' AI ticks
+      // Stagger agents' AI ticks. Derived from the id rather than Math.random
+      // so it stays stable across re-renders — and so every agent gets its own
+      // offset, which a module-level random constant did not.
+      decisionTimer: unitIntervalFromId(id) * DECISION_INTERVAL,
       routeQueue: [],
       isImpulseBrowse: false,
+      goalFixtureId: null,
+      sideBias: sideBiasFromId(id),
       _seekDir: new THREE.Vector3(),
       _forward: new THREE.Vector3(),
+      _accel: new THREE.Vector3(),
+      _agentForce: new THREE.Vector3(),
+      _obstacleForce: new THREE.Vector3(),
       visibleAgentIds: [],
     };
     beginRouteToNextGoal(s);
     stateRef.current = s;
   }
 
+  // Publish to the shared map on mount (rather than waiting for the first
+  // frame) so neighbours can see this agent from the very first tick.
+  useEffect(() => {
+    const currentAgentMap = agentMapRef.current;
+    const kin = stateRef.current!.kin;
+    currentAgentMap?.set(id, kin);
+
+    return () => {
+      currentAgentMap?.delete(id);
+    };
+  }, [id, agentMapRef]);
+
   useFrame((_, rawDelta) => {
     const group = groupRef.current;
     const s = stateRef.current;
     if (!group || !s) return;
 
-    // UPDATE LIVE POSITION IN SHARED TRACKER
-    if (agentMapRef.current) {
-      agentMapRef.current.set(id, s.pos);
+    // Keep the shared tracker pointing at this agent's live kinematics. The
+    // map holds the object by reference, so this is only a re-registration
+    // guard rather than a per-frame copy.
+    if (agentMapRef.current && !agentMapRef.current.has(id)) {
+      agentMapRef.current.set(id, s.kin);
     }
 
     const dt = rawDelta * simSpeedRef.current;
@@ -591,74 +582,128 @@ export const RealisticAgent: React.FC<AgentProps> = ({
       group.rotation.y =
         browseBaseYaw + Math.sin(lookPhase) * randomLookVariance;
 
+      // A browsing shopper is stationary — and, just as importantly, reads as
+      // a static obstacle to everyone else. Zeroing the published velocity is
+      // what makes neighbours route around them instead of extrapolating a
+      // stale heading and walking straight through.
+      s.vel.set(0, 0, 0);
+
       s.dwellTimer -= dt;
       if (s.dwellTimer <= 0) {
         advanceAfterBrowsing(s);
       }
     } else if (s.routeQueue.length > 0) {
-      const target = s.routeQueue[0];
-      const distToTarget = s.pos.distanceTo(target);
-
-      if (distToTarget < ARRIVAL_RADIUS) {
+      // Retire every waypoint already reached. A loop rather than a single
+      // shift because at high sim speeds an agent can clear more than one
+      // waypoint in a frame.
+      while (
+        s.routeQueue.length > 0 &&
+        s.pos.distanceTo(s.routeQueue[0]) < ARRIVAL_RADIUS
+      ) {
         s.routeQueue.shift();
-        if (s.routeQueue.length === 0) {
-          handleArrival(s, persona);
-        }
+      }
+
+      if (s.routeQueue.length === 0) {
+        handleArrival(s, persona);
+        s.vel.multiplyScalar(Math.max(0, 1 - dt / RELAXATION_TIME)); // ease to a stop
       } else {
-        // Seek steering, with persona.speed treated as "units/sec" (scaled
-        // by FRAME_RATE_BASELINE).
-        s._seekDir
-          .subVectors(target, s.pos)
-          .normalize()
-          .multiplyScalar(persona.speed * FRAME_RATE_BASELINE);
+        /* ------------------------------------------------------------------
+         * POWER-LAW STEERING
+         * Acceleration is the sum of three terms:
+         *   1. goal attraction — relax toward the preferred velocity
+         *   2. agent repulsion — power-law in time-to-collision
+         *   3. fixture repulsion — same law, against static geometry
+         * ----------------------------------------------------------------*/
+        const target = s.routeQueue[0];
 
-        const avoidForce = computeAgentAvoidance(
-          id,
-          s.pos,
-          agentMapRef.current,
-          _scratchDir,
-        );
+        // 1. Preferred velocity: straight at the next waypoint, at this
+        //    persona's comfortable walking pace (m/s).
+        s._seekDir.subVectors(target, s.pos);
+        s._seekDir.y = 0;
+        if (s._seekDir.lengthSq() > 1e-8) {
+          s._seekDir.normalize().multiplyScalar(persona.speed);
+        }
+        s._accel.subVectors(s._seekDir, s.vel).divideScalar(RELAXATION_TIME);
 
-        const shelfAvoidForce = computeShelfAvoidance(
-          s.pos,
-          group.quaternion,
-          new THREE.Vector3(),
-        );
-
-        // Blend Preferred Velocity + Avoidance Velocity (Truncate to max speed)
-        s._seekDir.add(avoidForce).add(shelfAvoidForce);
-        if (
-          s._seekDir.lengthSq() >
-          (persona.speed * FRAME_RATE_BASELINE) ** 2
-        ) {
-          s._seekDir
-            .normalize()
-            .multiplyScalar(persona.speed * FRAME_RATE_BASELINE);
+        // Heading drives the anisotropic vision weighting. Use actual travel
+        // direction while moving; fall back to which way the body is pointing
+        // when nearly stopped, since a near-zero velocity has no usable
+        // direction.
+        if (s.vel.lengthSq() > MIN_HEADING_SPEED_SQ) {
+          s._forward.copy(s.vel).setY(0).normalize();
+        } else {
+          s._forward.set(0, 0, 1).applyQuaternion(group.quaternion);
+          s._forward.y = 0;
+          s._forward.normalize();
         }
 
-        const velSmoothing = frameLerpAlpha(0.1, dt);
-        s.vel.lerp(s._seekDir, velSmoothing);
+        // 2 & 3. Anticipatory repulsion.
+        computeAgentInteractionForce(
+          id,
+          s.kin,
+          s._forward,
+          s.sideBias,
+          agentMapRef.current,
+          s._agentForce,
+        );
+        computeObstacleForce(
+          s.kin,
+          s._forward,
+          s.sideBias,
+          COLLIDER_BOXES,
+          // The fixture being walked up to is not an obstacle to be avoided —
+          // it's the destination. Repelling from it would stall the agent
+          // just outside its own arrival radius.
+          s.goalFixtureId
+            ? (COLLIDER_BOX_BY_ID.get(s.goalFixtureId) ?? null)
+            : null,
+          s._obstacleForce,
+        );
+
+        s._accel.add(s._agentForce).add(s._obstacleForce);
+        s._accel.y = 0;
+        if (s._accel.lengthSq() > MAX_ACCELERATION * MAX_ACCELERATION) {
+          s._accel.setLength(MAX_ACCELERATION);
+        }
+
+        // Semi-implicit Euler: integrate velocity first, then step position
+        // with the updated velocity.
+        s.vel.addScaledVector(s._accel, dt);
+        s.vel.y = 0;
+
+        const maxSpeed = persona.speed * MAX_SPEED_MULTIPLIER;
+        if (s.vel.lengthSq() > maxSpeed * maxSpeed) {
+          s.vel.setLength(maxSpeed);
+        }
         s.pos.addScaledVector(s.vel, dt);
 
-        resolveFixtureCollisions(s.pos);
-
-        group.position.copy(s.pos);
-
-        if (s.vel.lengthSq() > 0.0001) {
+        if (s.vel.lengthSq() > 1e-4) {
           const facingAngle = Math.atan2(s.vel.x, s.vel.z);
-          const rotSmoothing = frameLerpAlpha(0.15, dt);
-          // NOTE: a plain lerp isn't angle-aware, so a turn that crosses the
-          // -pi/pi boundary can spin the long way round. Not an issue on
-          // this nav graph's turn angles, but worth fixing with a
-          // quaternion slerp if we extend the graph later.
-          group.rotation.y = THREE.MathUtils.lerp(
-            group.rotation.y,
-            facingAngle,
-            rotSmoothing,
+          // Wrap the delta into [-pi, pi] before lerping, so a turn across the
+          // -pi/pi seam takes the short way round instead of spinning back
+          // through a full circle. The power law produces sharper, more
+          // frequent course changes than the old seek did, which makes this
+          // reachable rather than theoretical.
+          const delta = Math.atan2(
+            Math.sin(facingAngle - group.rotation.y),
+            Math.cos(facingAngle - group.rotation.y),
           );
+          group.rotation.y += delta * frameLerpAlpha(0.15, dt);
         }
       }
+    } else {
+      // Arrived and idle (e.g. standing at the checkout).
+      s.vel.set(0, 0, 0);
     }
+
+    // ---- Contact resolution -------------------------------------------
+    // The power law is anticipatory, not a hard constraint, so it can be
+    // beaten by a fast sim speed or a genuine crush. These run for every
+    // agent every frame — including stationary ones, so a queue that builds
+    // up at the checkout still shuffles apart instead of interpenetrating.
+    resolveAgentOverlap(id, s.kin, agentMapRef.current);
+    resolveObstaclePenetration(s.pos, s.kin.radius, COLLIDER_BOXES);
+    group.position.copy(s.pos);
 
     // Direct DOM update, no React re-render.
     if (infoRef.current) {

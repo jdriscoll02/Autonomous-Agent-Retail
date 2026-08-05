@@ -17,6 +17,22 @@ export type MacroState =
   | "CHECKOUT" // heading to / waiting at the checkout counter
   | "ABANDON"; // given up and abandoned cart
 
+/**
+ * What one agent publishes to the shared spatial tracker. The power-law
+ * avoidance model needs relative *velocity* as well as relative position —
+ * time-to-collision is undefined without it — so neighbours are exchanged as
+ * full kinematic state rather than bare positions.
+ *
+ * These are live references to each agent's own vectors, not copies, so the
+ * tracker stays allocation-free and always reads current-frame values.
+ */
+export interface AgentKinematics {
+  position: THREE.Vector3;
+  velocity: THREE.Vector3;
+  /** Physical body radius, used for hard contact resolution. */
+  radius: number;
+}
+
 export interface AgentData {
   id: string;
   persona: Persona;
