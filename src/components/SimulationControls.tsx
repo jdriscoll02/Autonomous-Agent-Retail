@@ -47,9 +47,9 @@ export function SimulationControls({
   showNavGraph,
   onToggleNavGraph,
 }: SimulationControlsProps) {
-  const [speed, setSpeed] = useState(simSpeedRef.current);
+  const [speed, setSpeed] = useState(1);
   const [paused, setPaused] = useState(false);
-  const lastSpeedRef = useRef(simSpeedRef.current);
+  const lastSpeedRef = useRef(1);
 
   const handleSpeedChange = useCallback(
     (e: React.ChangeEvent<HTMLInputElement>) => {

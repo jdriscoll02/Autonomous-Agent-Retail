@@ -10,34 +10,34 @@ The system simulates shopper behavior using a decoupled architecture that separa
 
 ```mermaid
 flowchart TD
-    CTRL["Simulation Controls<br/>simSpeedRef — pause, sim speed"]
+    CTRL["Simulation Controls<br/>simSpeedRef - pause, sim speed"]
     STATIC["Static Store Data<br/>NAV_NODES, STORE_FIXTURES"]
 
     subgraph TRACKER["Shared Spatial Tracker (useAgentTracker)"]
-        MAP["Map&lt;agentId, AgentKinematics&gt;<br/>registered once on mount, held by reference —<br/>position &amp; velocity mutated in place every frame"]
+        MAP["Map of agentId to AgentKinematics<br/>registered once on mount, held by reference -<br/>position and velocity mutated in place every frame"]
     end
 
-    subgraph DECISION["Decision Tick — staggered, ~200ms per agent"]
+    subgraph DECISION["Decision Tick - staggered, ~200ms per agent"]
         PERCEPT["Perception<br/>FOV cone + raycast line-of-sight<br/>computeVisibleAgents"]
-        PATIENCE["Patience &amp; Abandonment<br/>checkout congestion, threshold overrides"]
-        COGMAP["Cognitive Map<br/>sight goal fixture → Bayesian belief update<br/>src/lib/cognitiveMap.ts"]
-        IMPULSE["Impulse Utility Score<br/>Attractiveness × ImpulseWeight ×<br/>DistanceFactor × PatienceFactor"]
+        PATIENCE["Patience and Abandonment<br/>checkout congestion, threshold overrides"]
+        COGMAP["Cognitive Map<br/>sight goal fixture, then Bayesian belief update<br/>src/lib/cognitiveMap.ts"]
+        IMPULSE["Impulse Utility Score<br/>Attractiveness x ImpulseWeight x<br/>DistanceFactor x PatienceFactor"]
         FSM["Macro FSM<br/>SEARCH_ITEM / IMPULSE_DIVERT /<br/>BROWSE_FIXTURE / CHECKOUT / ABANDON"]
 
         PERCEPT --> PATIENCE --> COGMAP --> IMPULSE --> FSM
     end
 
-    subgraph PATHING["Pathfinding — on goal change or belief correction"]
+    subgraph PATHING["Pathfinding - on goal change or belief correction"]
         DIJKSTRA["Dijkstra over NAV_NODES<br/>findShortestPath"]
         SMOOTH["smoothPath<br/>line-of-sight corner cutting"]
         DIJKSTRA --> SMOOTH
     end
 
-    subgraph STEER["Local Steering — every frame, src/lib/socialForce.ts"]
-        GOAL["Goal Attraction<br/>(v_pref − v) / relaxationTime"]
+    subgraph STEER["Local Steering - every frame, src/lib/socialForce.ts"]
+        GOAL["Goal Attraction<br/>(v_pref - v) / relaxationTime"]
         SOCIAL["Power-Law Agent Repulsion<br/>time-to-collision force, vision-weighted"]
         OBSTACLE["Power-Law Obstacle Repulsion<br/>nearest fixture AABB surface point"]
-        INTEGRATE["Semi-implicit Euler Integration<br/>v += a·dt, pos += v·dt"]
+        INTEGRATE["Semi-implicit Euler Integration<br/>v += a times dt, pos += v times dt"]
         CONTACT["Hard Contact Backstop<br/>resolveAgentOverlap / resolveObstaclePenetration"]
 
         GOAL --> INTEGRATE
@@ -46,9 +46,9 @@ flowchart TD
         INTEGRATE --> CONTACT
     end
 
-    subgraph OUT["Render &amp; Debug Output — every frame"]
-        THREE["Three.js Scene Graph<br/>group.position / rotation mutated directly"]
-        DOM["Direct DOM Stats Card<br/>state, patience, path confidence % —<br/>infoRef.innerHTML, bypasses React re-render"]
+    subgraph OUT["Render and Debug Output - every frame"]
+        THREEJS["Three.js Scene Graph<br/>group.position / rotation mutated directly"]
+        DOM["Direct DOM Stats Card<br/>state, patience, path confidence percent -<br/>infoRef.innerHTML, bypasses React re-render"]
     end
 
     CTRL --> DECISION
@@ -62,9 +62,9 @@ flowchart TD
 
     MAP -->|"neighbour kinematics"| PERCEPT
     MAP -->|"neighbour kinematics"| SOCIAL
-    CONTACT -.->|"pos &amp; vel mutated in place"| MAP
+    CONTACT -.->|"pos and vel mutated in place"| MAP
 
-    CONTACT --> THREE
+    CONTACT --> THREEJS
     DECISION -.->|"debug readout"| DOM
 
     STEER -.->|"next frame"| DECISION
